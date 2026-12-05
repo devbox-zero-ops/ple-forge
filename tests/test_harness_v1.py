@@ -884,3 +884,121 @@ def test_unmodified_stub_deliverable_blocked(tmp_path: pathlib.Path) -> None:
     assert sim.error_message is None
     assert len(llm.seen_messages) == 3
     assert "built model" in stub.read_text(encoding="utf-8")
+
+
+def test_py_deliverable_isolated_scratch_catches_relative_path_and_missing_argv1(
+    tmp_path: pathlib.Path,
+) -> None:
+    """Verifies isolated scratch audit blocks scripts that rely on relative input files or ignore sys.argv[1]."""
+    bad_rel = tmp_path / "solution.py"
+    bad_rel.write_text(
+        "import sys, pathlib\n"
+        "data = pathlib.Path('../input/sheet.png').read_bytes()\n"
+        "pathlib.Path(sys.argv[1]).write_bytes(data)\n",
+        encoding="utf-8",
+    )
+    f1 = verifier.audit_local_file(bad_rel)
+    assert not f1.ok
+    assert any("isolated scratch execution failed" in e for e in f1.errors)
+
+    bad_no_out = tmp_path / "solution_no_write.py"
+    bad_no_out.write_text(
+        "import sys\n_target = sys.argv[1]\nprint('forgot to write')\n",
+        encoding="utf-8",
+    )
+    f2 = verifier.audit_local_file(bad_no_out)
+    assert not f2.ok
+    assert any("sys.argv[1]" in e for e in f2.errors)
+
+
+def test_py_deliverable_isolated_scratch_passes_self_contained_script(
+    tmp_path: pathlib.Path,
+) -> None:
+    """Verifies a clean self-contained generator writing valid JSON to sys.argv[1] passes isolated scratch audit."""
+    good = tmp_path / "solution.py"
+    good.write_text(
+        "import json, pathlib, sys\n"
+        "out = pathlib.Path(sys.argv[1] if len(sys.argv) > 1 else 'output/out.json')\n"
+        "out.parent.mkdir(parents=True, exist_ok=True)\n"
+        "out.write_text(json.dumps({'status': 'ok', 'length_m': 42.5}), encoding='utf-8')\n",
+        encoding="utf-8",
+    )
+    finding = verifier.audit_local_file(good)
+    assert finding.ok, finding.errors
+    assert finding.details.get("scratch_rc") == 0
+    assert (finding.details.get("scratch_output_bytes") or 0) > 10
+
+
+def _make_minimal_docx(path: pathlib.Path, paragraphs: list[str]) -> None:
+    import zipfile
+    from xml.sax.saxutils import escape
+
+    body = "".join(
+        f"<w:p><w:r><w:t>{escape(p)}</w:t></w:r></w:p>" for p in paragraphs
+    )
+    xml = (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+        f"<w:body>{body}</w:body></w:document>"
+    )
+    with zipfile.ZipFile(path, "w") as zf:
+        zf.writestr("word/document.xml", xml)
+
+
+def test_docx_and_zip_docx_catch_blank_and_placeholders(
+    tmp_path: pathlib.Path,
+) -> None:
+    """Verifies DOCX XML audit catches blank documents and unresolved TBD/TODO placeholders both directly and inside ZIP."""
+    import zipfile
+
+    bad_docx = tmp_path / "report_tbd.docx"
+    _make_minimal_docx(bad_docx, ["Executive Summary", "TBD"])
+    f_bad = verifier.audit_local_file(bad_docx)
+    assert not f_bad.ok
+    assert any("placeholder" in e.lower() for e in f_bad.errors)
+
+    empty_docx = tmp_path / "empty.docx"
+    _make_minimal_docx(empty_docx, [])
+    f_empty = verifier.audit_local_file(empty_docx)
+    assert not f_empty.ok
+    assert any("non-empty" in e.lower() for e in f_empty.errors)
+
+    good_docx = tmp_path / "clean.docx"
+    _make_minimal_docx(good_docx, ["Structural Calculation Package", "Max demand ratio: 0.82 <= 0.90."])
+    assert verifier.audit_local_file(good_docx).ok
+
+    z_bad = tmp_path / "pkg_bad.zip"
+    with zipfile.ZipFile(z_bad, "w") as zf:
+        zf.write(bad_docx, "report.docx")
+    fz = verifier.audit_local_file(z_bad)
+    assert not fz.ok
+    assert any("placeholder" in e.lower() for e in fz.errors)
+
+
+def test_zip_dxf_and_csv_deep_audit(tmp_path: pathlib.Path) -> None:
+    """Verifies deep inside-ZIP audit catches empty DXF / placeholder CSV and passes valid CAD+CSV package."""
+    import zipfile
+    import ezdxf
+
+    empty_dxf = tmp_path / "empty.dxf"
+    ezdxf.new().saveas(str(empty_dxf))
+    bad_zip = tmp_path / "bad_cad.zip"
+    with zipfile.ZipFile(bad_zip, "w") as zf:
+        zf.write(empty_dxf, "plan.dxf")
+        zf.writestr("schedule.csv", "id,load_kn\nW01,TBD\n")
+    fb = verifier.audit_local_file(bad_zip)
+    assert not fb.ok
+    assert any("0 entities" in e for e in fb.errors)
+    assert any("placeholder" in e.lower() for e in fb.errors)
+
+    valid_dxf = tmp_path / "valid.dxf"
+    doc = ezdxf.new()
+    doc.modelspace().add_line((0, 0), (10, 0))
+    doc.saveas(str(valid_dxf))
+    good_zip = tmp_path / "good_cad.zip"
+    with zipfile.ZipFile(good_zip, "w") as zf:
+        zf.write(valid_dxf, "plan.dxf")
+        zf.writestr("schedule.csv", "id,load_kn\nW01,142.5\n")
+    fg = verifier.audit_local_file(good_zip)
+    assert fg.ok, fg.errors
+

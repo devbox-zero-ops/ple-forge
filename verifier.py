@@ -18,6 +18,11 @@ import pathlib
 import posixpath
 import py_compile
 import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import xml.etree.ElementTree as ET
 import zipfile
 from typing import Any
 
@@ -324,25 +329,43 @@ def _check_xlsx(path: pathlib.Path, finding: ArtifactFinding) -> None:
         )
 
 
-def _check_docx(path: pathlib.Path, finding: ArtifactFinding) -> None:
-    if not zipfile.is_zipfile(path):
-        finding.errors.append("docx is not a valid ZIP/OOXML archive")
+def _audit_docx_bytes(raw_bytes: bytes, label: str, errors: list[str], details: dict[str, Any] | None = None) -> None:
+    import io
+
+    if not zipfile.is_zipfile(io.BytesIO(raw_bytes)):
+        errors.append(f"{label}: not a valid ZIP/OOXML archive")
         return
     try:
-        import docx  # type: ignore
-
-        doc = docx.Document(str(path))
-        paras = [p.text.strip() for p in doc.paragraphs if p.text.strip()]
-        finding.details["paragraphs"] = len(paras)
-        finding.details["tables"] = len(doc.tables)
-        if not paras and not doc.tables:
-            finding.errors.append("docx has no non-empty paragraphs or tables")
-    except ImportError:
-        with zipfile.ZipFile(path) as zf:
-            if "word/document.xml" not in zf.namelist():
-                finding.errors.append("docx missing word/document.xml")
+        with zipfile.ZipFile(io.BytesIO(raw_bytes), "r") as dzf:
+            if "word/document.xml" not in dzf.namelist():
+                errors.append(f"{label}: missing word/document.xml")
+                return
+            root = ET.fromstring(dzf.read("word/document.xml"))
+            w_ns = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
+            paras: list[str] = []
+            placeholders: list[str] = []
+            for p_el in root.iter(f"{w_ns}p"):
+                txt = "".join(t.text or "" for t in p_el.iter(f"{w_ns}t")).strip()
+                if txt:
+                    paras.append(txt)
+                    if PLACEHOLDER_CELL_RE.match(txt):
+                        placeholders.append(txt)
+            tables = list(root.iter(f"{w_ns}tbl"))
+            if details is not None:
+                details["paragraphs"] = len(paras)
+                details["tables"] = len(tables)
+            if not paras and not tables:
+                errors.append(f"{label}: has no non-empty paragraphs or tables")
+            if placeholders:
+                errors.append(
+                    f"{label}: contains {len(placeholders)} unresolved placeholder(s): {', '.join(placeholders[:6])}"
+                )
     except Exception as exc:
-        finding.errors.append(f"docx failed to parse: {exc}")
+        errors.append(f"{label}: docx XML parse error: {exc}")
+
+
+def _check_docx(path: pathlib.Path, finding: ArtifactFinding) -> None:
+    _audit_docx_bytes(path.read_bytes(), path.name, finding.errors, finding.details)
 
 
 def _check_pdf(path: pathlib.Path, finding: ArtifactFinding) -> None:
@@ -445,34 +468,89 @@ def _check_zip(path: pathlib.Path, finding: ArtifactFinding) -> None:
                         import openpyxl  # type: ignore
                         raw = zf.read(info.filename)
                         wb = openpyxl.load_workbook(io.BytesIO(raw), data_only=True)
-                        errs = []
+                        wb_f = openpyxl.load_workbook(io.BytesIO(raw), data_only=False)
+                        errs: list[str] = []
+                        uncached: list[str] = []
+                        phs: list[str] = []
                         non_empty = 0
                         for sn in wb.sheetnames:
-                            for row in wb[sn].iter_rows(values_only=False):
-                                for cell in row:
+                            ws_v, ws_f = wb[sn], wb_f[sn]
+                            for r_i, row in enumerate(ws_v.iter_rows(values_only=False), start=1):
+                                for c_i, cell in enumerate(row, start=1):
                                     val = cell.value
+                                    raw_v = ws_f.cell(r_i, c_i).value
                                     if val is not None and val != "":
                                         non_empty += 1
-                                    if isinstance(val, str) and val.strip() in EXCEL_ERROR_TOKENS:
-                                        errs.append(f"{info.filename}:{sn}!{cell.coordinate}={val.strip()}")
+                                    elif isinstance(raw_v, str) and raw_v.startswith("="):
+                                        uncached.append(f"{info.filename}:{sn}!{cell.coordinate}")
+                                    if isinstance(val, str):
+                                        sv = val.strip()
+                                        if sv in EXCEL_ERROR_TOKENS:
+                                            errs.append(f"{info.filename}:{sn}!{cell.coordinate}={sv}")
+                                        elif PLACEHOLDER_CELL_RE.match(sv):
+                                            phs.append(f"{info.filename}:{sn}!{cell.coordinate}={sv}")
                         if non_empty == 0:
-                            finding.errors.append(f"zip member {info.filename} has 0 non-empty cells")
+                            finding.errors.append(f"zip member {info.filename} has 0 non-empty cached cells")
+                        if uncached:
+                            finding.errors.append(
+                                f"zip member {info.filename} has {len(uncached)} uncached formula(s) reading None under data_only=True ({', '.join(uncached[:6])})"
+                            )
                         if errs:
                             finding.errors.append(
                                 f"zip member {info.filename} has {len(errs)} Excel formula error(s): {', '.join(errs[:8])}"
+                            )
+                        if phs:
+                            finding.errors.append(
+                                f"zip member {info.filename} has {len(phs)} unresolved placeholder(s): {', '.join(phs[:6])}"
                             )
                     except ImportError:
                         pass
                     except Exception as exc:
                         finding.errors.append(f"zip member {info.filename} failed xlsx parse: {exc}")
+                elif mext == ".docx":
+                    _audit_docx_bytes(zf.read(info.filename), f"zip:{info.filename}", finding.errors)
+                elif mext == ".dxf":
+                    raw_dxf = zf.read(info.filename)
+                    with tempfile.TemporaryDirectory(prefix="ple_zip_dxf_") as td:
+                        tmp_dxf = pathlib.Path(td) / "member.dxf"
+                        tmp_dxf.write_bytes(raw_dxf)
+                        sub_f = ArtifactFinding(path=info.filename, ok=False)
+                        _check_dxf(tmp_dxf, sub_f)
+                        for e in sub_f.errors:
+                            finding.errors.append(f"zip member {info.filename}: {e}")
                 elif mext == ".pdf":
                     head = zf.read(info.filename)[:5]
                     if head != b"%PDF-":
                         finding.errors.append(f"zip member {info.filename} missing %PDF- header")
                 elif mext == ".ifc":
-                    head = zf.read(info.filename)[:256].decode("utf-8", errors="replace")
-                    if "ISO-10303-21" not in head:
-                        finding.errors.append(f"zip member {info.filename} missing ISO-10303-21 header")
+                    raw_ifc = zf.read(info.filename)
+                    with tempfile.TemporaryDirectory(prefix="ple_zip_ifc_") as td:
+                        tmp_ifc = pathlib.Path(td) / "member.ifc"
+                        tmp_ifc.write_bytes(raw_ifc)
+                        sub_f = ArtifactFinding(path=info.filename, ok=False)
+                        _check_ifc(tmp_ifc, sub_f)
+                        for e in sub_f.errors:
+                            finding.errors.append(f"zip member {info.filename}: {e}")
+                elif mext == ".csv":
+                    try:
+                        import csv as _csv
+                        txt = zf.read(info.filename).decode("utf-8", errors="replace")
+                        rows = [r for r in _csv.reader(io.StringIO(txt)) if any(c.strip() for c in r)]
+                        if not rows:
+                            finding.errors.append(f"zip member {info.filename} csv has 0 non-empty rows")
+                        else:
+                            csv_phs = [
+                                c.strip()
+                                for r in rows
+                                for c in r
+                                if PLACEHOLDER_CELL_RE.match(c.strip())
+                            ]
+                            if csv_phs:
+                                finding.errors.append(
+                                    f"zip member {info.filename} csv has {len(csv_phs)} unresolved placeholder(s)"
+                                )
+                    except Exception as exc:
+                        finding.errors.append(f"zip member {info.filename} invalid csv: {exc}")
                 elif mext == ".json":
                     try:
                         json.loads(zf.read(info.filename).decode("utf-8"))
@@ -485,6 +563,74 @@ def _check_zip(path: pathlib.Path, finding: ArtifactFinding) -> None:
                         finding.errors.append(f"zip member {info.filename} python syntax error: {exc}")
     except zipfile.BadZipFile as exc:
         finding.errors.append(f"invalid zip archive: {exc}")
+
+
+def _infer_script_output_name(src: str) -> str:
+    low = src.lower()
+    if "ifcopenshell" in low or ".ifc" in low:
+        return "model.ifc"
+    if "ezdxf" in low or ".dxf" in low:
+        return "out.dxf"
+    if ".xlsx" in low:
+        return "out.xlsx"
+    if ".zip" in low:
+        return "submission.zip"
+    if ".json" in low:
+        return "out.json"
+    return "artifact.out"
+
+
+def _check_py_deliverable(path: pathlib.Path, finding: ArtifactFinding) -> None:
+    try:
+        py_compile.compile(str(path), doraise=True)
+    except py_compile.PyCompileError as exc:
+        finding.errors.append(f"python syntax error: {exc}")
+        return
+    # Skip isolated execution for library modules or test files
+    if path.name.startswith("test_") or path.name == "__init__.py":
+        return
+    src = path.read_text(encoding="utf-8", errors="replace")
+    uses_argv1 = bool(re.search(r"sys\.argv\s*\[\s*1\s*\]", src))
+    is_cli_gen = uses_argv1 or ("if __name__" in src and ("argparse" in src or "ifcopenshell" in src or "output/" in src))
+    if not is_cli_gen:
+        return
+    out_name = _infer_script_output_name(src)
+    with tempfile.TemporaryDirectory(prefix="ple_py_scratch_") as td:
+        td_path = pathlib.Path(td)
+        (td_path / "output").mkdir()
+        tmp_script = td_path / path.name
+        shutil.copyfile(path, tmp_script)
+        tmp_out = td_path / out_name
+        try:
+            proc = subprocess.run(
+                [sys.executable, str(tmp_script), str(tmp_out)],
+                cwd=str(td_path),
+                capture_output=True,
+                text=True,
+                timeout=45,
+            )
+        except subprocess.TimeoutExpired:
+            finding.errors.append("isolated scratch execution timed out (>45s)")
+            return
+        finding.details["scratch_rc"] = proc.returncode
+        if proc.returncode != 0:
+            err_tail = (proc.stderr or proc.stdout or "").strip()[-400:]
+            finding.errors.append(
+                f"isolated scratch execution failed (rc={proc.returncode}): {err_tail} — "
+                "deliverable script must run self-contained from any working directory without relative input paths"
+            )
+            return
+        if uses_argv1 and (not tmp_out.is_file() or tmp_out.stat().st_size == 0):
+            finding.errors.append(
+                f"script references sys.argv[1] but wrote no non-empty deliverable to sys.argv[1] ({out_name})"
+            )
+            return
+        if tmp_out.is_file() and tmp_out.stat().st_size > 0:
+            finding.details["scratch_output_bytes"] = tmp_out.stat().st_size
+            if tmp_out.suffix.lower() in (".ifc", ".dxf", ".xlsx", ".zip", ".json", ".pdf", ".docx"):
+                sub = audit_local_file(tmp_out)
+                for e in sub.errors:
+                    finding.errors.append(f"generated {out_name}: {e}")
 
 
 def audit_local_file(path: str | pathlib.Path) -> ArtifactFinding:
@@ -526,10 +672,7 @@ def audit_local_file(path: str | pathlib.Path) -> ArtifactFinding:
     elif ext == ".dxf":
         _check_dxf(p, finding)
     elif ext == ".py":
-        try:
-            py_compile.compile(str(p), doraise=True)
-        except py_compile.PyCompileError as exc:
-            finding.errors.append(f"python syntax error: {exc}")
+        _check_py_deliverable(p, finding)
     elif ext == ".json":
         try:
             json.loads(p.read_text(encoding="utf-8"))
@@ -602,9 +745,9 @@ print(json.dumps({
 
 
 def build_container_audit_script(paths: tuple[str, ...] | list[str]) -> str:
-    """Returns a self-contained container-side Python audit command (with deep inside-ZIP & uncached-formula checks)."""
+    """Returns a self-contained container-side Python audit command (with deep inside-ZIP, uncached-formula, DOCX XML & isolated .py scratch checks)."""
     py_code = r"""
-import io, json, os, pathlib, py_compile, re, zipfile
+import csv, io, json, os, pathlib, py_compile, re, shutil, subprocess, sys, tempfile, xml.etree.ElementTree as ET, zipfile
 
 paths = json.loads(os.environ["PLE_AUDIT_PATHS"])
 ERR_TOKS = {"#REF!", "#DIV/0!", "#VALUE!", "#NAME?", "#N/A", "#NUM!", "#NULL!"}
@@ -647,6 +790,72 @@ def audit_xlsx_bytes(raw_bytes, label, errors):
     except Exception as exc:
         errors.append(f"{label}: xlsx error {exc}")
 
+def audit_docx_bytes(raw_bytes, label, errors):
+    if not zipfile.is_zipfile(io.BytesIO(raw_bytes)):
+        errors.append(f"{label}: invalid docx zip")
+        return
+    try:
+        with zipfile.ZipFile(io.BytesIO(raw_bytes), "r") as dzf:
+            if "word/document.xml" not in dzf.namelist():
+                errors.append(f"{label}: missing word/document.xml")
+                return
+            root = ET.fromstring(dzf.read("word/document.xml"))
+            w_ns = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
+            paras, phs = [], []
+            for pel in root.iter(f"{w_ns}p"):
+                txt = "".join(t.text or "" for t in pel.iter(f"{w_ns}t")).strip()
+                if txt:
+                    paras.append(txt)
+                    if PH_RE.match(txt):
+                        phs.append(txt)
+            tables = list(root.iter(f"{w_ns}tbl"))
+            if not paras and not tables:
+                errors.append(f"{label}: 0 non-empty paragraphs or tables")
+            if phs:
+                errors.append(f"{label}: {len(phs)} unresolved placeholder(s): {', '.join(phs[:6])}")
+    except Exception as exc:
+        errors.append(f"{label}: docx XML error {exc}")
+
+def audit_ifc_file(fp, label, errors, details=None):
+    head = pathlib.Path(fp).read_bytes()[:256].decode("utf-8", errors="replace")
+    if "ISO-10303-21" not in head:
+        errors.append(f"{label}: missing ISO-10303-21 header")
+        return
+    try:
+        import ifcopenshell
+        m = ifcopenshell.open(str(fp))
+        if details is not None:
+            details["entities"] = len(list(m))
+        try:
+            import ifcopenshell.validate
+            vlog = ifcopenshell.validate.json_logger()
+            ifcopenshell.validate.validate(m, vlog, express_rules=True)
+            if vlog.statements:
+                sample = [str(s.get("message", s))[:140] for s in vlog.statements[:5]]
+                errors.append(f"{label}: ifc EXPRESS violations ({len(vlog.statements)}): {'; '.join(sample)}")
+        except ImportError:
+            pass
+    except ImportError:
+        pass
+    except Exception as exc:
+        errors.append(f"{label}: ifc error {exc}")
+
+def audit_dxf_file(fp, label, errors, details=None):
+    try:
+        import ezdxf
+        d = ezdxf.readfile(str(fp))
+        n = len(d.modelspace())
+        if details is not None:
+            details["entities"] = n
+        if n == 0:
+            errors.append(f"{label}: dxf has 0 modelspace entities")
+    except ImportError:
+        txt = pathlib.Path(fp).read_text(encoding="utf-8", errors="replace")
+        if "EOF" not in txt or "SECTION" not in txt:
+            errors.append(f"{label}: dxf missing SECTION/EOF")
+    except Exception as exc:
+        errors.append(f"{label}: dxf error {exc}")
+
 out = []
 for raw in paths:
     p = pathlib.Path(raw)
@@ -687,54 +896,72 @@ for raw in paths:
                             mext = pathlib.Path(info.filename).suffix.lower()
                             if mext == ".xlsx":
                                 audit_xlsx_bytes(zf.read(info.filename), f"zip:{info.filename}", item["errors"])
+                            elif mext == ".docx":
+                                audit_docx_bytes(zf.read(info.filename), f"zip:{info.filename}", item["errors"])
+                            elif mext == ".dxf":
+                                with tempfile.TemporaryDirectory() as td:
+                                    fp = pathlib.Path(td) / "m.dxf"
+                                    fp.write_bytes(zf.read(info.filename))
+                                    audit_dxf_file(fp, f"zip:{info.filename}", item["errors"])
+                            elif mext == ".ifc":
+                                with tempfile.TemporaryDirectory() as td:
+                                    fp = pathlib.Path(td) / "m.ifc"
+                                    fp.write_bytes(zf.read(info.filename))
+                                    audit_ifc_file(fp, f"zip:{info.filename}", item["errors"])
+                            elif mext == ".csv":
+                                rows = [r for r in csv.reader(io.StringIO(zf.read(info.filename).decode("utf-8", errors="replace"))) if any(c.strip() for c in r)]
+                                if not rows:
+                                    item["errors"].append(f"zip:{info.filename}: csv has 0 non-empty rows")
+                                elif any(PH_RE.match(c.strip()) for r in rows for c in r):
+                                    item["errors"].append(f"zip:{info.filename}: csv contains unresolved placeholders")
                             elif mext == ".pdf":
                                 if zf.read(info.filename)[:5] != b"%PDF-":
                                     item["errors"].append(f"zip member {info.filename} invalid pdf header")
-                            elif mext == ".ifc":
-                                if "ISO-10303-21" not in zf.read(info.filename)[:256].decode("utf-8", errors="replace"):
-                                    item["errors"].append(f"zip member {info.filename} invalid ifc header")
                             elif mext == ".json":
                                 json.loads(zf.read(info.filename).decode("utf-8"))
                             elif mext == ".py":
                                 compile(zf.read(info.filename).decode("utf-8", errors="replace"), info.filename, "exec")
                 elif ext == ".py":
                     py_compile.compile(str(p), doraise=True)
+                    src = p.read_text(encoding="utf-8", errors="replace")
+                    uses_argv1 = bool(re.search(r"sys\.argv\s*\[\s*1\s*\]", src))
+                    is_cli_gen = uses_argv1 or ("if __name__" in src and ("argparse" in src or "ifcopenshell" in src or "output/" in src))
+                    if is_cli_gen and not p.name.startswith("test_") and p.name != "__init__.py":
+                        low = src.lower()
+                        oname = "model.ifc" if ("ifcopenshell" in low or ".ifc" in low) else ("out.dxf" if ".dxf" in low else ("out.xlsx" if ".xlsx" in low else ("out.json" if ".json" in low else "artifact.out")))
+                        with tempfile.TemporaryDirectory() as td:
+                            tdp = pathlib.Path(td)
+                            (tdp / "output").mkdir()
+                            ts = tdp / p.name
+                            shutil.copyfile(p, ts)
+                            tout = tdp / oname
+                            proc = subprocess.run([sys.executable, str(ts), str(tout)], cwd=str(tdp), capture_output=True, text=True, timeout=45)
+                            item["details"]["scratch_rc"] = proc.returncode
+                            if proc.returncode != 0:
+                                err_tail = (proc.stderr or proc.stdout or "").strip()[-400:]
+                                item["errors"].append(f"isolated scratch execution failed (rc={proc.returncode}): {err_tail}")
+                            elif uses_argv1 and (not tout.is_file() or tout.stat().st_size == 0):
+                                item["errors"].append(f"script references sys.argv[1] but wrote no non-empty file to {oname}")
+                            elif tout.is_file() and tout.stat().st_size > 0:
+                                item["details"]["scratch_output_bytes"] = tout.stat().st_size
+                                if oname.endswith(".ifc"):
+                                    audit_ifc_file(tout, f"generated:{oname}", item["errors"], item["details"])
+                                elif oname.endswith(".dxf"):
+                                    audit_dxf_file(tout, f"generated:{oname}", item["errors"], item["details"])
+                                elif oname.endswith(".xlsx"):
+                                    audit_xlsx_bytes(tout.read_bytes(), f"generated:{oname}", item["errors"])
+                                elif oname.endswith(".json"):
+                                    json.loads(tout.read_text(encoding="utf-8"))
                 elif ext == ".json":
                     json.loads(p.read_text(encoding="utf-8"))
                 elif ext == ".ifc":
-                    head = p.read_bytes()[:256].decode("utf-8", errors="replace")
-                    if "ISO-10303-21" not in head:
-                        item["errors"].append("missing ISO-10303-21 header")
-                    else:
-                        try:
-                            import ifcopenshell
-                            m = ifcopenshell.open(str(p))
-                            item["details"]["entities"] = len(list(m))
-                            try:
-                                import ifcopenshell.validate
-                                vlog = ifcopenshell.validate.json_logger()
-                                ifcopenshell.validate.validate(m, vlog, express_rules=True)
-                                if vlog.statements:
-                                    sample = [str(s.get("message", s))[:140] for s in vlog.statements[:5]]
-                                    item["errors"].append(f"ifc EXPRESS violations ({len(vlog.statements)}): {'; '.join(sample)}")
-                            except ImportError:
-                                pass
-                        except ImportError:
-                            pass
+                    audit_ifc_file(p, p.name, item["errors"], item["details"])
                 elif ext == ".dxf":
-                    try:
-                        import ezdxf
-                        d = ezdxf.readfile(str(p))
-                        item["details"]["entities"] = len(d.modelspace())
-                        if item["details"]["entities"] == 0:
-                            item["errors"].append("dxf has 0 modelspace entities")
-                    except ImportError:
-                        pass
+                    audit_dxf_file(p, p.name, item["errors"], item["details"])
                 elif ext == ".xlsx":
                     audit_xlsx_bytes(p.read_bytes(), p.name, item["errors"])
                 elif ext == ".docx":
-                    if not zipfile.is_zipfile(p):
-                        item["errors"].append("invalid docx zip")
+                    audit_docx_bytes(p.read_bytes(), p.name, item["errors"])
                 elif ext == ".pdf":
                     if not p.read_bytes()[:5] == b"%PDF-":
                         item["errors"].append("missing %PDF- header")
