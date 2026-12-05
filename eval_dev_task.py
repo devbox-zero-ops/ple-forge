@@ -93,19 +93,29 @@ async def run_dev_task(
     with tempfile.TemporaryDirectory(prefix=f"ple_dev_{task_dir.name}_") as td:
         sandbox_root = pathlib.Path(td)
         # Stage filesystem contents matching the container's WORKDIR + mount_root layout
+        src_fs_effective = src_fs
+        ignore_pat = shutil.ignore_patterns("__pycache__", "*.pyc")
         if workdir == mount_root:
             staged_fs = sandbox_root
-            shutil.copytree(src_fs, staged_fs, dirs_exist_ok=True)
+            shutil.copytree(src_fs, staged_fs, dirs_exist_ok=True, ignore=ignore_pat)
             session_workdir = workdir
         elif mount_root.startswith(workdir.rstrip("/") + "/"):
             rel_mount = mount_root[len(workdir.rstrip("/")) + 1 :]
             staged_fs = sandbox_root / rel_mount
-            shutil.copytree(src_fs, staged_fs)
+            shutil.copytree(src_fs, staged_fs, ignore=ignore_pat)
+            session_workdir = workdir
+        elif workdir.startswith(mount_root.rstrip("/") + "/") and (
+            src_fs / workdir[len(mount_root.rstrip("/")) + 1 :]
+        ).is_dir():
+            rel_wd = workdir[len(mount_root.rstrip("/")) + 1 :]
+            src_fs_effective = src_fs / rel_wd
+            staged_fs = sandbox_root
+            shutil.copytree(src_fs_effective, staged_fs, dirs_exist_ok=True, ignore=ignore_pat)
             session_workdir = workdir
         else:
             mount_rel = mount_root.lstrip("/")
             staged_fs = sandbox_root / mount_rel
-            shutil.copytree(src_fs, staged_fs)
+            shutil.copytree(src_fs, staged_fs, ignore=ignore_pat)
             session_workdir = "/"
 
         cfg = harness_v1.HarnessConfig(
@@ -156,11 +166,11 @@ async def run_dev_task(
         # Find created/modified files under staged_fs
         created_outputs: list[dict[str, Any]] = []
         for p in sorted(staged_fs.rglob("*")):
-            if not p.is_file():
+            if not p.is_file() or "__pycache__" in p.parts or p.suffix == ".pyc":
                 continue
             rel = p.relative_to(staged_fs)
-            orig = src_fs / rel
-            if not orig.exists() or orig.stat().st_size != p.stat().st_size:
+            orig = src_fs_effective / rel
+            if not orig.exists() or orig.stat().st_size != p.stat().st_size or orig.read_bytes() != p.read_bytes():
                 audit = verifier.audit_local_file(p)
                 created_outputs.append(
                     {

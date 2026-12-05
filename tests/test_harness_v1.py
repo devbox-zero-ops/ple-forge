@@ -119,9 +119,24 @@ def test_deterministic_artifact_verifier(tmp_path: pathlib.Path) -> None:
     bad_py = tmp_path / "broken.py"
     bad_py.write_text("def oops(:\n", encoding="utf-8")
 
-    # Valid IFC header & corrupt IFC
+    # Valid IFC (real minimal IFC4 when ifcopenshell is installed) & corrupt IFC
     good_ifc = tmp_path / "model.ifc"
-    good_ifc.write_text("ISO-10303-21;\nHEADER;\nENDSEC;\nDATA;\nENDSEC;\nEND-ISO-10303-21;\n", encoding="utf-8")
+    try:
+        import ifcopenshell  # type: ignore
+
+        m = ifcopenshell.file(schema="IFC4")
+        proj = m.createIfcProject(ifcopenshell.guid.new(), None, "TestProject")
+        ctx = m.createIfcGeometricRepresentationContext(None, "Model", 3, 1e-5, m.createIfcAxis2Placement3D(m.createIfcCartesianPoint((0.0, 0.0, 0.0))))
+        proj.RepresentationContexts = [ctx]
+        units = m.createIfcUnitAssignment([m.createIfcSIUnit(None, "LENGTHUNIT", "MILLI", "METRE")])
+        proj.UnitsInContext = units
+        site = m.createIfcSite(ifcopenshell.guid.new(), None, "Site")
+        m.createIfcRelAggregates(ifcopenshell.guid.new(), None, None, None, proj, [site])
+        proxy = m.createIfcBuildingElementProxy(ifcopenshell.guid.new(), None, "Marker")
+        m.createIfcRelContainedInSpatialStructure(ifcopenshell.guid.new(), None, None, None, [proxy], site)
+        m.write(str(good_ifc))
+    except ImportError:
+        good_ifc.write_text("ISO-10303-21;\nHEADER;\nENDSEC;\nDATA;\nENDSEC;\nEND-ISO-10303-21;\n", encoding="utf-8")
     bad_ifc = tmp_path / "bad.ifc"
     bad_ifc.write_text("NOT AN IFC FILE", encoding="utf-8")
 
@@ -1330,6 +1345,417 @@ def test_local_runner_windows_tmp_script_reads_filesystem_path(tmp_path: pathlib
         assert "wind-load-123" in res["output"]
         # Original /tmp/ script must remain untouched
         assert (tmp_dir / "inspect_data.py").read_text(encoding="utf-8") == script_src
+
+
+def test_v26_optional_and_bare_filename_contract_extraction() -> None:
+    """Regression test (v2.6): optional/default side files stay out of required_files; bare output names extracted."""
+    mep_instr = (
+        "One self-contained Python script at `output/solution.py` that builds the model "
+        "and writes one IFC4 file to `sys.argv[1]` (default `output/model.ifc`).\n"
+        "6. **Drawing-note reconciliation log (optional side file)** — You may write "
+        "`output/reconciliation.json` next to the IFC. Its absence is not a gate failure."
+    )
+    c1 = verifier.extract_deliverable_contract(mep_instr, "/app/files/project_a")
+    assert c1.required_files == ("/app/files/project_a/output/solution.py",)
+    assert "/app/files/project_a/output/model.ifc" in c1.optional_files
+    assert "/app/files/project_a/output/reconciliation.json" in c1.optional_files
+
+    bare_instr = (
+        "Use the attached Record_TEMPLATE.docx form and keep its sections. "
+        "Save it as Verification_Memo_BlockC.docx."
+    )
+    c2 = verifier.extract_deliverable_contract(bare_instr, "/filesystem")
+    assert c2.required_files == ("/filesystem/Verification_Memo_BlockC.docx",)
+
+    named_instr = (
+        "Review Screening_Memo_v1.docx against Load_Export.xlsx. "
+        "Return your work as a single Word document named Final_Screen_Memo.docx."
+    )
+    c3 = verifier.extract_deliverable_contract(named_instr, "/filesystem")
+    assert c3.required_files == ("/filesystem/Final_Screen_Memo.docx",)
+
+
+def test_v26_csv_dxf_xlsx_ifc_deep_integrity_checks(tmp_path: pathlib.Path) -> None:
+    """Regression test (v2.6): standalone CSV, DXF audit/placeholder/NaN, XLSX NaN, and IFC product checks."""
+    # Standalone CSV checks
+    bad_csv = tmp_path / "schedule_bad.csv"
+    bad_csv.write_text("id,qty,cost\nA1,NaN,100\nA2,5\nA3,#DIV/0!,TBD\n", encoding="utf-8")
+    fc = verifier.audit_local_file(bad_csv)
+    assert not fc.ok
+    joined_csv = " | ".join(fc.errors)
+    assert "column count" in joined_csv
+    assert "NaN/Inf" in joined_csv
+    assert "Excel error" in joined_csv
+    assert "placeholder" in joined_csv
+
+    good_csv = tmp_path / "schedule_ok.csv"
+    good_csv.write_text("id,qty,cost\nA1,10,1250.5\nA2,4,800.0\n", encoding="utf-8")
+    fc_ok = verifier.audit_local_file(good_csv)
+    assert fc_ok.ok, fc_ok.errors
+    assert fc_ok.details["rows"] == 3 and fc_ok.details["columns"] == 3
+
+    # DXF placeholder text check
+    ezdxf = pytest.importorskip("ezdxf")
+    bad_dxf = tmp_path / "sheet_tbd.dxf"
+    doc = ezdxf.new("R2010")
+    doc.modelspace().add_text("TBD").set_placement((0, 0))
+    doc.saveas(bad_dxf)
+    fd = verifier.audit_local_file(bad_dxf)
+    assert not fd.ok
+    assert any("placeholder" in e.lower() for e in fd.errors)
+
+    # XLSX non-finite value check (both string "NaN"/"inf" and float("inf"))
+    openpyxl = pytest.importorskip("openpyxl")
+    bad_xlsx = tmp_path / "nan_calc.xlsx"
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws["A1"] = "Load"
+    ws["B1"] = "NaN"
+    ws["C1"] = float("inf")
+    wb.save(bad_xlsx)
+    fx = verifier.audit_local_file(bad_xlsx)
+    assert not fx.ok
+    assert any("non-finite" in e.lower() for e in fx.errors)
+
+    # IFC missing IfcProduct check (when ifcopenshell installed)
+    ifcopenshell = pytest.importorskip("ifcopenshell")
+    empty_ifc = tmp_path / "empty_shell.ifc"
+    m = ifcopenshell.file(schema="IFC4")
+    m.createIfcProject(ifcopenshell.guid.new(), None, "EmptyShell")
+    m.write(str(empty_ifc))
+    fi = verifier.audit_local_file(empty_ifc)
+    assert not fi.ok
+    assert any("IfcProduct" in e for e in fi.errors)
+
+
+def test_v26_mcp_error_resilience_retry_pagination_and_readonly_guard(
+    tmp_path: pathlib.Path,
+) -> None:
+    """Regression test (v2.6): MCP startup/transient retries, uncaught MCPError prevention, pagination & RO guard."""
+    # Strengthened read-only MCP guard checks
+    for mut in ("execute_sql", "schedule_meeting", "publish_page", "rename_file", "append_row"):
+        assert harness_v1.MUTATING_MCP_RE.search(mut), f"Expected mutating match for {mut}"
+    for ro in ("list_rows", "get_schema", "select_records", "search_wiki", "inspect_model"):
+        assert not harness_v1.MUTATING_MCP_RE.search(ro), f"Unexpected mutating match for {ro}"
+
+    state = {"init_calls": 0, "tool_calls": 0}
+
+    def flaky_mcp(url: str, req: dict[str, Any]) -> dict[str, Any]:
+        method = req.get("method")
+        rid = req.get("id", 1)
+        if method == "initialize":
+            state["init_calls"] += 1
+            if state["init_calls"] == 1:
+                return {"__http_status__": 503, "__body__": "booting up"}
+            return {
+                "jsonrpc": "2.0",
+                "id": rid,
+                "result": {
+                    "protocolVersion": "2025-06-18",
+                    "capabilities": {"tools": {}},
+                    "serverInfo": {"name": "flaky", "version": "1.0"},
+                },
+            }
+        if method == "notifications/initialized":
+            return {"jsonrpc": "2.0", "result": {}}
+        if method == "tools/list":
+            return {
+                "jsonrpc": "2.0",
+                "id": rid,
+                "result": {
+                    "tools": [
+                        {
+                            "name": "get_pressure",
+                            "description": "Query line pressure by tag.",
+                            "inputSchema": {
+                                "type": "object",
+                                "properties": {"tag": {"type": "string"}},
+                                "required": ["tag"],
+                            },
+                        }
+                    ]
+                },
+            }
+        if method == "tools/call":
+            state["tool_calls"] += 1
+            params = req.get("params") or {}
+            args = params.get("arguments") or {}
+            # First call with wrong param -> JSON-RPC -32602 error (must NOT crash harness!)
+            if "tag" not in args:
+                return {
+                    "jsonrpc": "2.0",
+                    "id": rid,
+                    "error": {"code": -32602, "message": "Invalid params: missing required field 'tag'"},
+                }
+            # First valid call hits transient HTTP 503 -> must auto-retry and succeed!
+            if state["tool_calls"] == 2:
+                return {"__http_status__": 503, "__body__": "temporary overload"}
+            return {
+                "jsonrpc": "2.0",
+                "id": rid,
+                "result": {"content": [{"type": "text", "text": '{"psi": 85.0}'}]},
+            }
+        return {"jsonrpc": "2.0", "id": rid, "error": {"code": -32601, "message": "unknown"}}
+
+    llm = ScriptedLLM(
+        [
+            # Turn 1: sends wrong argument key -> receives error + inputSchema hint instead of crashing
+            harness_v1.ModelReply(
+                message={
+                    "role": "assistant",
+                    "content": None,
+                    "tool_calls": [
+                        {
+                            "id": "tc_bad_arg",
+                            "type": "function",
+                            "function": {"name": "apps__get_pressure", "arguments": '{"id": "P-1"}'},
+                        }
+                    ],
+                },
+                finish_reason="tool_calls",
+                input_tokens=400,
+                output_tokens=20,
+            ),
+            # Turn 2: fixes argument to `tag` -> hits transient 503 -> auto-retries -> gets 85.0 psi
+            harness_v1.ModelReply(
+                message={
+                    "role": "assistant",
+                    "content": None,
+                    "tool_calls": [
+                        {
+                            "id": "tc_good_arg",
+                            "type": "function",
+                            "function": {"name": "apps__get_pressure", "arguments": '{"tag": "P-1"}'},
+                        }
+                    ],
+                },
+                finish_reason="tool_calls",
+                input_tokens=500,
+                output_tokens=20,
+            ),
+            harness_v1.ModelReply(
+                message={"role": "assistant", "content": "Line P-1 pressure is 85.0 psi."},
+                finish_reason="stop",
+                input_tokens=600,
+                output_tokens=15,
+            ),
+        ]
+    )
+    sim = asyncio.run(
+        local_runner.run_local_protocol_session(
+            instruction="Check line P-1 pressure from MCP.",
+            sandbox_dir=tmp_path,
+            llm_client=llm,
+            config=harness_v1.HarnessConfig(
+                model_name="gemini-4-neon",
+                enable_workspace_probe=False,
+                enable_prefinish_gate=False,
+                max_verify_rounds=0,
+            ),
+            mcp_servers=[
+                {"name": "apps", "url": "http://127.0.0.1:8000/mcp/", "transport": "streamable-http"}
+            ],
+            mcp_handler=flaky_mcp,
+        )
+    )
+    assert sim.error_message is None
+    assert "85.0 psi" in (sim.done_message or "")
+    assert state["init_calls"] == 2  # retried 503 on startup
+    assert state["tool_calls"] == 3  # 1 bad param + 1 transient 503 + 1 retry success
+    # Confirm Turn 2 received the schema hint from Turn 1's MCPError
+    tool_err_msgs = [m["content"] for m in llm.seen_messages[1] if m.get("role") == "tool"]
+    assert any("expected inputSchema" in c and '"tag"' in c for c in tool_err_msgs), tool_err_msgs
+
+    # Verify MCPHub.find pagination & server filtering
+    hub = harness_v1.MCPHub()
+    hub.catalog = [
+        ("mail", {"name": f"mail_tool_{i}", "description": "email tool"}) for i in range(6)
+    ] + [("mysql", {"name": "query_db", "description": "sql query"})]
+    page1 = json.loads(hub.find("", server="mail", offset=0, limit=2))
+    assert page1["total_matches"] == 6
+    assert page1["returned"] == 2
+    assert page1["has_more"] is True
+    assert all(t["server"] == "mail" for t in page1["tools"])
+    or_hit = json.loads(hub.find("sql nonexistent_word"))
+    assert or_hit["total_matches"] == 1
+
+
+def test_v26_hysteresis_image_pruning_and_rgba_white_composite(tmp_path: pathlib.Path) -> None:
+    """Regression test (v2.6): image pruning uses hysteresis without truncating text, and RGBA composites onto white."""
+    import base64
+    import io
+    from PIL import Image
+
+    # 1. Hysteresis: 7 live images <= IMAGE_PRUNE_TRIGGER (8) -> zero pruning; 9 images -> prunes to MAX_LIVE_IMAGES (3)
+    long_text = "X" * (4 * harness_v1.CUT_KEEP)
+    msgs: list[dict[str, Any]] = [
+        {"role": "tool", "tool_call_id": "t0", "content": long_text},
+    ]
+    for i in range(7):
+        msgs.append(
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": f"[Visual inspection: sheet_{i}]"},
+                    {"type": "image_url", "image_url": {"url": f"data:image/png;base64,IMG{i}"}},
+                ],
+            }
+        )
+    assert harness_v1.count_live_images(msgs) == 7
+    assert harness_v1.count_live_images(msgs) <= harness_v1.IMAGE_PRUNE_TRIGGER
+
+    # Add 2 more images -> 9 > IMAGE_PRUNE_TRIGGER (8)
+    for i in range(7, 9):
+        msgs.append(
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": f"[Visual inspection: sheet_{i}]"},
+                    {"type": "image_url", "image_url": {"url": f"data:image/png;base64,IMG{i}"}},
+                ],
+            }
+        )
+    pruned = harness_v1.prune_old_images(msgs, keep_images=harness_v1.MAX_LIVE_IMAGES)
+    assert pruned == 9 - harness_v1.MAX_LIVE_IMAGES
+    assert harness_v1.count_live_images(msgs) == harness_v1.MAX_LIVE_IMAGES
+    # Crucially, text tool result MUST remain completely intact!
+    assert msgs[0]["content"] == long_text
+
+    # 2. Transparent RGBA PNG (black stroke on transparent (0,0,0,0) bg) must composite onto WHITE, not black!
+    rgba_path = tmp_path / "transparent_plan.png"
+    img = Image.new("RGBA", (32, 32), (0, 0, 0, 0))
+    img.putpixel((16, 16), (0, 0, 0, 255))
+    img.save(rgba_path, format="PNG")
+    cmd = verifier.build_container_image_script("/app/transparent_plan.png", max_dim=512)
+    res = local_runner._handle_request({"type": "exec", "command": cmd}, tmp_path, "/app", None)
+    payload = json.loads(res["output"])
+    assert payload["ok"] is True
+    rendered = Image.open(io.BytesIO(base64.b64decode(payload["b64"])))
+    assert rendered.getpixel((0, 0)) == (255, 255, 255)  # background is white, not black!
+    assert rendered.getpixel((16, 16)) == (0, 0, 0)     # black stroke preserved!
+
+
+def test_v26_length_cutoff_continuation_and_relative_shadow_py(tmp_path: pathlib.Path) -> None:
+    """Regression test (v2.6): finish_reason='length' continues cleanly, and relative .py shadow path works on Windows."""
+    llm = ScriptedLLM(
+        [
+            harness_v1.ModelReply(
+                message={"role": "assistant", "content": "Part 1: computed load = 120 kN."},
+                finish_reason="length",
+                input_tokens=200,
+                output_tokens=100,
+            ),
+            harness_v1.ModelReply(
+                message={"role": "assistant", "content": "Part 2: governing check passes (DCR=0.78)."},
+                finish_reason="stop",
+                input_tokens=320,
+                output_tokens=40,
+            ),
+        ]
+    )
+    sim = asyncio.run(
+        local_runner.run_local_protocol_session(
+            instruction="Summarize the check.",
+            sandbox_dir=tmp_path,
+            llm_client=llm,
+            config=harness_v1.HarnessConfig(
+                model_name="gemini-4-neon",
+                enable_workspace_probe=False,
+                enable_prefinish_gate=False,
+                max_verify_rounds=0,
+            ),
+        )
+    )
+    assert sim.error_message is None
+    assert "Part 1" in (sim.done_message or "") and "Part 2" in (sim.done_message or "")
+    assert len(sim.usage_events) == 2
+
+    # Relative .py script reading aliased /filesystem/ path works on Windows without modifying original script
+    import tempfile
+
+    (tmp_path / "output").mkdir()
+    (tmp_path / "input").mkdir()
+    (tmp_path / "input" / "val.txt").write_text("mep-ok-77", encoding="utf-8")
+    script_p = tmp_path / "output" / "gen.py"
+    orig_src = (
+        "import pathlib\n"
+        "p = pathlib.Path('/filesystem/proj/input/val.txt')\n"
+        "print(p.read_text(encoding='utf-8').strip())\n"
+    )
+    script_p.write_text(orig_src, encoding="utf-8")
+    with tempfile.TemporaryDirectory() as td_tmp:
+        res = local_runner._handle_request(
+            {"type": "exec", "command": "python3 output/gen.py"},
+            tmp_path,
+            "/app/files/proj",
+            None,
+            tmp_dir=pathlib.Path(td_tmp),
+            path_aliases={"/filesystem": "/app/files"},
+        )
+        assert res["ok"] is True
+        assert res["exit_code"] == 0, res
+        assert "mep-ok-77" in res["output"]
+        assert script_p.read_text(encoding="utf-8") == orig_src
+
+
+def test_v26_dockerfile_workdir_parser_and_stream_miderror_recovery(tmp_path: pathlib.Path) -> None:
+    """Regression test (v2.6): Dockerfile COPY/WORKDIR/symlink parsing + timeout fall-through to wrap_up."""
+    import eval_dev_task
+
+    df = tmp_path / "Dockerfile"
+    df.write_text(
+        "FROM python:3.11-slim\n"
+        "COPY filesystem/ /app/files/\n"
+        "RUN ln -s /app/files /filesystem\n"
+        "WORKDIR /app/files/dc_model__hall_seed000_d000__mep_routing\n",
+        encoding="utf-8",
+    )
+    mount_root, workdir, aliases = eval_dev_task.detect_mount_and_workdir(df)
+    assert mount_root == "/app/files"
+    assert workdir == "/app/files/dc_model__hall_seed000_d000__mep_routing"
+    assert aliases == {"/filesystem": "/app/files"}
+
+    # Timeout fall-through: when tool_choice="auto" times out before wrap_up, harness runs wrap_up summary call
+    class SlowThenSummaryLLM:
+        def __init__(self) -> None:
+            self.calls: list[str] = []
+
+        async def chat(
+            self,
+            messages: list[dict[str, Any]],
+            tools: list[dict[str, Any]],
+            tool_choice: str = "auto",
+        ) -> harness_v1.ModelReply:
+            self.calls.append(tool_choice)
+            if tool_choice != "none":
+                raise asyncio.TimeoutError()
+            return harness_v1.ModelReply(
+                message={"role": "assistant", "content": "Clean wrap-up summary delivered."},
+                finish_reason="stop",
+                input_tokens=150,
+                output_tokens=20,
+            )
+
+    slow_llm = SlowThenSummaryLLM()
+    sim = asyncio.run(
+        local_runner.run_local_protocol_session(
+            instruction="Produce summary.",
+            sandbox_dir=tmp_path,
+            llm_client=slow_llm,
+            config=harness_v1.HarnessConfig(
+                model_name="gemini-4-neon",
+                enable_workspace_probe=False,
+                enable_prefinish_gate=False,
+                max_verify_rounds=0,
+            ),
+            agent_timeout_sec=16,  # eff_wrap_up = 15s -> left <= until_sec after 1s
+        )
+    )
+    assert sim.error_message is None
+    assert "Clean wrap-up summary delivered." in (sim.done_message or "")
+    assert "none" in slow_llm.calls
+
+
 
 
 

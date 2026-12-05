@@ -11,8 +11,11 @@ fingerprints or hardcodes any benchmark task.
 
 from __future__ import annotations
 
+import csv
 import dataclasses
+import io
 import json
+import math
 import os
 import pathlib
 import posixpath
@@ -85,10 +88,34 @@ _PATH_TOKEN_RE = re.compile(
 
 # Phrases that strongly signal a deliverable target path vs an input reference file.
 _TARGET_CONTEXT_RE = re.compile(
-    r"(?:write|save|deliver|output|create|generate|produce|submit|place|put|store|export)"
+    r"(?:write|save|deliver|output|create|generate|produce|submit|place|put|store|export|return)"
     r"[^\n]{0,180}",
     re.IGNORECASE,
 )
+
+# Bare deliverable filenames explicitly named after strong output-naming cues,
+# e.g. `Save it as Report_RevA.docx` or `document named Screen_Memo.docx`.
+_BARE_OUTPUT_FILE_RE = re.compile(
+    r"(?:save(?:\s+(?:it|this|the\s+\w+))?\s+as"
+    r"|return(?:\s+your\s+work)?\s+as\s+(?:a\s+)?(?:single\s+)?(?:\w+\s+){0,3}?(?:named|called)"
+    r"|(?:document|file|memo|report|workbook|spreadsheet|script|archive)\s+(?:named|called)"
+    r"|deliver(?:\s+it)?\s+as"
+    r"|write(?:\s+it)?\s+(?:as|to))\s+[`\"']?"
+    r"([A-Za-z0-9][A-Za-z0-9._-]{2,120}\.(?:zip|ifc|dxf|docx|xlsx|pdf|py|json|csv|md|txt))"
+    r"[`\"']?(?=$|[\s.,;:)])",
+    re.IGNORECASE,
+)
+
+# Advisory/optional phrasing around a mentioned path so optional side files
+# never block completion in the deterministic pre-finish gate.
+_OPTIONAL_CONTEXT_RE = re.compile(
+    r"\b(?:optional(?:\s+side\s+file)?|you\s+may\s+(?:also\s+)?write|may\s+write|"
+    r"if\s+desired|if\s+provided|not\s+a\s+gate\s+failure|absence\s+is\s+not|"
+    r"not\s+required)\b",
+    re.IGNORECASE,
+)
+
+_CSV_NONFINITE_RE = re.compile(r"^\s*(?:nan|[+-]?inf(?:inity)?)\s*$", re.I)
 
 
 def normalize_model_key(model_name: str) -> str:
@@ -148,18 +175,25 @@ class DeliverableContract:
     workdir: str
     required_files: tuple[str, ...]
     expected_extensions: tuple[str, ...]
+    optional_files: tuple[str, ...] = ()
 
     def to_prompt_block(self) -> str:
         """Formats the contract as a compact prompt checklist."""
-        if not self.required_files:
+        if not self.required_files and not self.optional_files:
             return (
                 "No single hard-coded file path was auto-extracted; carefully"
                 " verify the exact deliverable path(s), filenames, and formats"
                 " stated in the task instruction and project docs (e.g. task.md)."
             )
-        lines = ["Auto-detected candidate deliverable path(s) to verify before finishing:"]
-        for p in self.required_files:
-            lines.append(f"  - `{p}`")
+        lines: list[str] = []
+        if self.required_files:
+            lines.append("Auto-detected candidate deliverable path(s) to verify before finishing:")
+            for p in self.required_files:
+                lines.append(f"  - `{p}`")
+        if self.optional_files:
+            lines.append("Optional/default side path(s) mentioned (not required to pass pre-finish gate):")
+            for p in self.optional_files:
+                lines.append(f"  - `{p}`")
         return "\n".join(lines)
 
 
@@ -169,32 +203,64 @@ def _resolve_posix(path: str, workdir: str) -> str:
     return posixpath.normpath(posixpath.join(workdir or "/", path))
 
 
+def _is_optional_mention(instruction: str, token: str) -> bool:
+    """Returns True if every mention of `token` in `instruction` is inside an optional/default-arg context."""
+    text = instruction or ""
+    matches = [m for m in re.finditer(re.escape(token), text)]
+    if not matches:
+        return False
+    for m in matches:
+        start = max(0, m.start() - 160)
+        end = min(len(text), m.end() + 140)
+        window = text[start:end]
+        # Check if this occurrence is clearly optional or a parenthetical CLI default like `(default output/model.ifc)`
+        pre = text[max(0, m.start() - 40) : m.start()]
+        is_cli_default = bool(re.search(r"\(\s*default\s+[`\"']?$", pre, re.I))
+        is_opt = bool(_OPTIONAL_CONTEXT_RE.search(window))
+        if not (is_opt or is_cli_default):
+            return False
+    return True
+
+
 def extract_deliverable_contract(
     instruction: str, workdir: str = "/app"
 ) -> DeliverableContract:
-    """Extracts candidate deliverable paths from a task instruction.
+    """Extracts candidate required and optional deliverable paths from a task instruction.
 
-    Prioritizes paths appearing in explicit output/write/deliver clauses and
-    paths under `output/` or `submission/`, avoiding input-only reference docs
-    such as `task.md` or `README.md`.
+    Prioritizes paths appearing in explicit output/write/deliver clauses,
+    bare filenames after strong output-naming cues (`Save it as ...`), and
+    paths under `output/` or `submission/`, while filtering out reference docs
+    and classifying explicitly optional or CLI-default paths separately.
     """
     candidates: list[str] = []
+    optionals: list[str] = []
 
-    def _add(raw: str) -> None:
+    def _add(raw: str, *, force_optional: bool = False) -> None:
         cleaned = raw.strip().rstrip(".,;:")
         base = posixpath.basename(cleaned).lower()
-        if base in ("task.md", "readme.md", "instructions.md"):
+        if base in ("task.md", "readme.md", "instructions.md") or "template" in base:
             return
         resolved = _resolve_posix(cleaned, workdir)
-        if resolved not in candidates:
-            candidates.append(resolved)
+        is_opt = force_optional or _is_optional_mention(instruction or "", cleaned)
+        if is_opt:
+            if resolved not in candidates and resolved not in optionals:
+                optionals.append(resolved)
+        else:
+            if resolved in optionals:
+                optionals.remove(resolved)
+            if resolved not in candidates:
+                candidates.append(resolved)
 
     # Pass 1: paths inside explicit write/deliver/save/submit clauses.
     for clause in _TARGET_CONTEXT_RE.findall(instruction or ""):
         for match in _PATH_TOKEN_RE.findall(clause):
             _add(match)
 
-    # Pass 2: explicit output/ or submission/ relative or absolute targets.
+    # Pass 2: explicit bare filenames after strong output-naming cues (e.g. `Save it as Report.docx`).
+    for match in _BARE_OUTPUT_FILE_RE.findall(instruction or ""):
+        _add(match)
+
+    # Pass 3: explicit output/ or submission/ relative or absolute targets.
     for match in _PATH_TOKEN_RE.findall(instruction or ""):
         low = match.lower()
         if (
@@ -215,20 +281,23 @@ def extract_deliverable_contract(
     )
     if proj_dir_match:
         proj_dir = proj_dir_match.group(1).rstrip("/")
-        normalized: list[str] = []
-        for p in candidates:
-            # If a relative path like `output/submission.zip` resolved against `/app`
-            # while the prompt says "working in /filesystem/foo", rewrite to proj_dir.
-            rel_marker = posixpath.join(workdir or "/app", "output/")
-            if p.startswith(rel_marker) and proj_dir != (workdir or "/app"):
-                alt = posixpath.normpath(
-                    posixpath.join(proj_dir, p[len((workdir or "/app").rstrip("/")) + 1 :])
-                )
-                if alt not in normalized:
-                    normalized.append(alt)
-            elif p not in normalized:
-                normalized.append(p)
-        candidates = normalized
+        rel_marker = posixpath.join(workdir or "/app", "output/")
+
+        def _rewrite_list(items: list[str]) -> list[str]:
+            out: list[str] = []
+            for p in items:
+                if p.startswith(rel_marker) and proj_dir != (workdir or "/app"):
+                    alt = posixpath.normpath(
+                        posixpath.join(proj_dir, p[len((workdir or "/app").rstrip("/")) + 1 :])
+                    )
+                    if alt not in out:
+                        out.append(alt)
+                elif p not in out:
+                    out.append(p)
+            return out
+
+        candidates = _rewrite_list(candidates)
+        optionals = [p for p in _rewrite_list(optionals) if p not in candidates]
 
     exts = tuple(
         sorted({posixpath.splitext(p)[1].lower() for p in candidates if "." in posixpath.basename(p)})
@@ -237,6 +306,7 @@ def extract_deliverable_contract(
         workdir=workdir or "/app",
         required_files=tuple(candidates),
         expected_extensions=exts,
+        optional_files=tuple(optionals),
     )
 
 
@@ -296,6 +366,7 @@ def _check_xlsx(path: pathlib.Path, finding: ArtifactFinding) -> None:
     formula_errs: list[str] = []
     uncached_formulas: list[str] = []
     placeholders: list[str] = []
+    non_finite: list[str] = []
     non_empty = 0
     for sname in wb.sheetnames:
         ws = wb[sname]
@@ -308,10 +379,14 @@ def _check_xlsx(path: pathlib.Path, finding: ArtifactFinding) -> None:
                     non_empty += 1
                 elif isinstance(raw_val, str) and raw_val.startswith("="):
                     uncached_formulas.append(f"{sname}!{cell.coordinate}")
-                if isinstance(val, str):
+                if isinstance(val, float) and not math.isfinite(val):
+                    non_finite.append(f"{sname}!{cell.coordinate}={val}")
+                elif isinstance(val, str):
                     sv = val.strip()
                     if sv in EXCEL_ERROR_TOKENS:
                         formula_errs.append(f"{sname}!{cell.coordinate}={sv}")
+                    elif _CSV_NONFINITE_RE.match(sv):
+                        non_finite.append(f"{sname}!{cell.coordinate}={sv}")
                     elif PLACEHOLDER_CELL_RE.match(sv):
                         placeholders.append(f"{sname}!{cell.coordinate}={sv}")
     finding.details["non_empty_cells"] = non_empty
@@ -327,6 +402,11 @@ def _check_xlsx(path: pathlib.Path, finding: ArtifactFinding) -> None:
         sample = ", ".join(formula_errs[:10])
         finding.errors.append(
             f"xlsx contains {len(formula_errs)} Excel formula error(s): {sample}"
+        )
+    if non_finite:
+        sample = ", ".join(non_finite[:8])
+        finding.errors.append(
+            f"xlsx contains {len(non_finite)} non-finite numeric cell(s) (NaN/Inf): {sample}"
         )
     if placeholders:
         sample = ", ".join(placeholders[:8])
@@ -396,6 +476,64 @@ def _check_pdf(path: pathlib.Path, finding: ArtifactFinding) -> None:
         finding.errors.append(f"pdf failed to open: {exc}")
 
 
+def _audit_csv_bytes(
+    raw_bytes: bytes,
+    label: str,
+    errors: list[str],
+    warnings: list[str] | None = None,
+    details: dict[str, Any] | None = None,
+) -> None:
+    try:
+        txt = raw_bytes.decode("utf-8-sig", errors="replace")
+        rows = [r for r in csv.reader(io.StringIO(txt)) if any(c.strip() for c in r)]
+    except Exception as exc:
+        errors.append(f"{label}: invalid csv ({exc})")
+        return
+    if not rows:
+        errors.append(f"{label}: csv has 0 non-empty rows")
+        return
+    header = rows[0]
+    ncols = len(header)
+    if details is not None:
+        details["rows"] = len(rows)
+        details["columns"] = ncols
+    if all(not c.strip() for c in header):
+        errors.append(f"{label}: csv header row is blank")
+    if len(rows) == 1:
+        if warnings is not None:
+            warnings.append(f"{label}: csv has header row only (0 data rows)")
+    ragged = [i + 1 for i, r in enumerate(rows[1:], start=1) if len(r) != ncols]
+    if ragged and ncols > 1:
+        sample = ", ".join(str(x) for x in ragged[:6])
+        errors.append(
+            f"{label}: csv has {len(ragged)} row(s) with column count != header ({ncols}) at row(s) {sample}"
+        )
+    phs: list[str] = []
+    excel_errs: list[str] = []
+    non_finite: list[str] = []
+    for r_i, r in enumerate(rows, start=1):
+        for c_i, cell in enumerate(r, start=1):
+            sv = cell.strip()
+            if not sv:
+                continue
+            if sv in EXCEL_ERROR_TOKENS:
+                excel_errs.append(f"R{r_i}C{c_i}={sv}")
+            elif PLACEHOLDER_CELL_RE.match(sv):
+                phs.append(f"R{r_i}C{c_i}={sv}")
+            elif r_i > 1 and _CSV_NONFINITE_RE.match(sv):
+                non_finite.append(f"R{r_i}C{c_i}={sv}")
+    if excel_errs:
+        errors.append(f"{label}: csv contains Excel error token(s): {', '.join(excel_errs[:8])}")
+    if non_finite:
+        errors.append(f"{label}: csv contains non-finite value(s) (NaN/Inf): {', '.join(non_finite[:8])}")
+    if phs:
+        errors.append(f"{label}: csv contains {len(phs)} unresolved placeholder(s): {', '.join(phs[:6])}")
+
+
+def _check_csv(path: pathlib.Path, finding: ArtifactFinding) -> None:
+    _audit_csv_bytes(path.read_bytes(), path.name, finding.errors, finding.warnings, finding.details)
+
+
 def _check_ifc(path: pathlib.Path, finding: ArtifactFinding) -> None:
     head = path.read_bytes()[:256].decode("utf-8", errors="replace")
     if "ISO-10303-21" not in head:
@@ -409,6 +547,21 @@ def _check_ifc(path: pathlib.Path, finding: ArtifactFinding) -> None:
         finding.details["entities"] = len(list(model))
         if finding.details["entities"] < 5:
             finding.errors.append("ifc contains fewer than 5 entities")
+        projects = list(model.by_type("IfcProject"))
+        products = list(model.by_type("IfcProduct"))
+        finding.details["ifc_projects"] = len(projects)
+        finding.details["ifc_products"] = len(products)
+        if not projects:
+            finding.errors.append("ifc missing IfcProject spatial root")
+        if not products:
+            finding.errors.append("ifc contains 0 IfcProduct entities")
+        bad_pts = 0
+        for pt in model.by_type("IfcCartesianPoint"):
+            coords = getattr(pt, "Coordinates", None) or ()
+            if any(isinstance(v, float) and not math.isfinite(v) for v in coords):
+                bad_pts += 1
+        if bad_pts:
+            finding.errors.append(f"ifc contains {bad_pts} IfcCartesianPoint(s) with NaN/Inf coordinates")
         try:
             import ifcopenshell.validate  # type: ignore
 
@@ -432,11 +585,41 @@ def _check_dxf(path: pathlib.Path, finding: ArtifactFinding) -> None:
         import ezdxf  # type: ignore
 
         doc = ezdxf.readfile(str(path))
-        msp_count = len(doc.modelspace())
+        msp = doc.modelspace()
+        msp_count = len(msp)
         finding.details["dxf_version"] = doc.dxfversion
         finding.details["modelspace_entities"] = msp_count
+        finding.details["layers"] = len(doc.layers)
         if msp_count == 0:
             finding.errors.append("dxf modelspace has 0 entities")
+            return
+        aud = doc.audit()
+        if aud.has_errors:
+            sample = [str(e)[:120] for e in aud.errors[:5]]
+            finding.errors.append(f"dxf audit found {len(aud.errors)} structural error(s): {'; '.join(sample)}")
+        text_count = 0
+        placeholders: list[str] = []
+        non_finite = 0
+        for ent in msp:
+            dxft = ent.dxftype()
+            if dxft in ("TEXT", "MTEXT"):
+                text_count += 1
+                txt = (ent.dxf.text if dxft == "TEXT" else ent.plain_text()).strip()
+                if txt and PLACEHOLDER_CELL_RE.match(txt):
+                    placeholders.append(txt)
+            for attr in ("start", "end", "center", "insert"):
+                if ent.dxf.hasattr(attr):
+                    pt = ent.dxf.get(attr)
+                    if any(isinstance(c, float) and not math.isfinite(c) for c in pt):
+                        non_finite += 1
+                        break
+        finding.details["text_entities"] = text_count
+        if non_finite:
+            finding.errors.append(f"dxf contains {non_finite} entity/entities with NaN/Inf coordinates")
+        if placeholders:
+            finding.errors.append(
+                f"dxf contains {len(placeholders)} unresolved placeholder text entity/entities: {', '.join(placeholders[:6])}"
+            )
     except ImportError:
         txt = path.read_text(encoding="utf-8", errors="replace")
         if "EOF" not in txt or "SECTION" not in txt:
@@ -489,9 +672,11 @@ def _check_zip(path: pathlib.Path, finding: ArtifactFinding) -> None:
                                         non_empty += 1
                                     elif isinstance(raw_v, str) and raw_v.startswith("="):
                                         uncached.append(f"{info.filename}:{sn}!{cell.coordinate}")
-                                    if isinstance(val, str):
+                                    if isinstance(val, float) and not math.isfinite(val):
+                                        errs.append(f"{info.filename}:{sn}!{cell.coordinate}={val}")
+                                    elif isinstance(val, str):
                                         sv = val.strip()
-                                        if sv in EXCEL_ERROR_TOKENS:
+                                        if sv in EXCEL_ERROR_TOKENS or _CSV_NONFINITE_RE.match(sv):
                                             errs.append(f"{info.filename}:{sn}!{cell.coordinate}={sv}")
                                         elif PLACEHOLDER_CELL_RE.match(sv):
                                             phs.append(f"{info.filename}:{sn}!{cell.coordinate}={sv}")
@@ -538,25 +723,7 @@ def _check_zip(path: pathlib.Path, finding: ArtifactFinding) -> None:
                         for e in sub_f.errors:
                             finding.errors.append(f"zip member {info.filename}: {e}")
                 elif mext == ".csv":
-                    try:
-                        import csv as _csv
-                        txt = zf.read(info.filename).decode("utf-8", errors="replace")
-                        rows = [r for r in _csv.reader(io.StringIO(txt)) if any(c.strip() for c in r)]
-                        if not rows:
-                            finding.errors.append(f"zip member {info.filename} csv has 0 non-empty rows")
-                        else:
-                            csv_phs = [
-                                c.strip()
-                                for r in rows
-                                for c in r
-                                if PLACEHOLDER_CELL_RE.match(c.strip())
-                            ]
-                            if csv_phs:
-                                finding.errors.append(
-                                    f"zip member {info.filename} csv has {len(csv_phs)} unresolved placeholder(s)"
-                                )
-                    except Exception as exc:
-                        finding.errors.append(f"zip member {info.filename} invalid csv: {exc}")
+                    _audit_csv_bytes(zf.read(info.filename), f"zip member {info.filename}", finding.errors, finding.warnings)
                 elif mext == ".json":
                     try:
                         json.loads(zf.read(info.filename).decode("utf-8"))
@@ -677,6 +844,8 @@ def audit_local_file(path: str | pathlib.Path) -> ArtifactFinding:
         _check_ifc(p, finding)
     elif ext == ".dxf":
         _check_dxf(p, finding)
+    elif ext == ".csv":
+        _check_csv(p, finding)
     elif ext == ".py":
         _check_py_deliverable(p, finding)
     elif ext == ".json":
@@ -708,21 +877,26 @@ def build_container_probe_script(workdir: str) -> str:
 import json, os, pathlib, importlib
 
 wd = os.environ.get("PLE_WORKDIR", os.getcwd())
-roots = [wd]
-for extra in ("/filesystem", "/app/files", "/app"):
-    if os.path.isdir(extra) and extra not in roots:
-        roots.append(extra)
+roots = []
+seen_roots = set()
+for cand in (wd, "/workspace", "/filesystem", "/app/files", "/app"):
+    if os.path.isdir(cand):
+        rp = os.path.realpath(cand)
+        if rp not in seen_roots:
+            seen_roots.add(rp)
+            roots.append(cand)
 
 files = []
-seen = set()
+seen_real = set()
 for root in roots:
     for dp, dns, fns in os.walk(root):
         dns[:] = [d for d in sorted(dns) if d not in (".git", "__pycache__", "node_modules", ".venv")]
         for fn in sorted(fns):
             full = os.path.join(dp, fn)
-            if full in seen:
+            rp = os.path.realpath(full)
+            if rp in seen_real:
                 continue
-            seen.add(full)
+            seen_real.add(rp)
             try:
                 st = os.stat(full)
                 files.append({"path": full, "size": st.st_size, "mtime": int(st.st_mtime)})
@@ -753,18 +927,54 @@ print(json.dumps({
 def build_container_audit_script(paths: tuple[str, ...] | list[str]) -> str:
     """Returns a self-contained container-side Python audit command (with deep inside-ZIP, uncached-formula, DOCX XML & isolated .py scratch checks)."""
     py_code = r"""
-import csv, io, json, os, pathlib, py_compile, re, shutil, subprocess, sys, tempfile, xml.etree.ElementTree as ET, zipfile
+import csv, io, json, math, os, pathlib, py_compile, re, shutil, subprocess, sys, tempfile, xml.etree.ElementTree as ET, zipfile
 
 paths = json.loads(os.environ["PLE_AUDIT_PATHS"])
 ERR_TOKS = {"#REF!", "#DIV/0!", "#VALUE!", "#NAME?", "#N/A", "#NUM!", "#NULL!"}
 PH_RE = re.compile(r"^\s*(tbd|tba|todo|xxx+|\?\?\+)\s*$", re.I)
+NONFIN_RE = re.compile(r"^\s*(?:nan|[+-]?inf(?:inity)?)\s*$", re.I)
+
+def audit_csv_bytes(raw_bytes, label, errors):
+    try:
+        txt = raw_bytes.decode("utf-8-sig", errors="replace")
+        rows = [r for r in csv.reader(io.StringIO(txt)) if any(c.strip() for c in r)]
+    except Exception as exc:
+        errors.append(f"{label}: invalid csv {exc}")
+        return
+    if not rows:
+        errors.append(f"{label}: csv has 0 non-empty rows")
+        return
+    ncols = len(rows[0])
+    if all(not c.strip() for c in rows[0]):
+        errors.append(f"{label}: csv header row is blank")
+    ragged = [i + 1 for i, r in enumerate(rows[1:], start=1) if len(r) != ncols]
+    if ragged and ncols > 1:
+        errors.append(f"{label}: csv has {len(ragged)} row(s) with column count != header ({ncols}) at row(s) {', '.join(str(x) for x in ragged[:6])}")
+    errs, nonfin, phs = [], [], []
+    for ri, r in enumerate(rows, start=1):
+        for ci, c in enumerate(r, start=1):
+            sv = c.strip()
+            if not sv:
+                continue
+            if sv in ERR_TOKS:
+                errs.append(f"R{ri}C{ci}={sv}")
+            elif PH_RE.match(sv):
+                phs.append(f"R{ri}C{ci}={sv}")
+            elif ri > 1 and NONFIN_RE.match(sv):
+                nonfin.append(f"R{ri}C{ci}={sv}")
+    if errs:
+        errors.append(f"{label}: csv Excel error tokens {', '.join(errs[:6])}")
+    if nonfin:
+        errors.append(f"{label}: csv non-finite values (NaN/Inf) {', '.join(nonfin[:6])}")
+    if phs:
+        errors.append(f"{label}: csv unresolved placeholders {', '.join(phs[:6])}")
 
 def audit_xlsx_bytes(raw_bytes, label, errors):
     try:
         import openpyxl
         wb_v = openpyxl.load_workbook(io.BytesIO(raw_bytes), data_only=True)
         wb_f = openpyxl.load_workbook(io.BytesIO(raw_bytes), data_only=False)
-        errs, uncached, phs = [], [], []
+        errs, uncached, phs, nonfin = [], [], [], []
         non_empty = 0
         for sn in wb_v.sheetnames:
             ws_v, ws_f = wb_v[sn], wb_f[sn]
@@ -776,10 +986,14 @@ def audit_xlsx_bytes(raw_bytes, label, errors):
                         non_empty += 1
                     elif isinstance(rv, str) and rv.startswith("="):
                         uncached.append(f"{sn}!{c.coordinate}")
-                    if isinstance(v, str):
+                    if isinstance(v, float) and not math.isfinite(v):
+                        nonfin.append(f"{sn}!{c.coordinate}={v}")
+                    elif isinstance(v, str):
                         sv = v.strip()
                         if sv in ERR_TOKS:
                             errs.append(f"{sn}!{c.coordinate}={sv}")
+                        elif NONFIN_RE.match(sv):
+                            nonfin.append(f"{sn}!{c.coordinate}={sv}")
                         elif PH_RE.match(sv):
                             phs.append(f"{sn}!{c.coordinate}={sv}")
         if non_empty == 0:
@@ -788,6 +1002,8 @@ def audit_xlsx_bytes(raw_bytes, label, errors):
             errors.append(f"{label}: {len(uncached)} uncached formula(s) read None under data_only=True ({', '.join(uncached[:6])}); write values or recalc via LibreOffice")
         if errs:
             errors.append(f"{label}: formula errors {', '.join(errs[:8])}")
+        if nonfin:
+            errors.append(f"{label}: non-finite cells (NaN/Inf) {', '.join(nonfin[:6])}")
         if phs:
             errors.append(f"{label}: unresolved placeholders {', '.join(phs[:6])}")
     except ImportError:
@@ -832,6 +1048,16 @@ def audit_ifc_file(fp, label, errors, details=None):
         m = ifcopenshell.open(str(fp))
         if details is not None:
             details["entities"] = len(list(m))
+        if not list(m.by_type("IfcProject")):
+            errors.append(f"{label}: ifc missing IfcProject spatial root")
+        if not list(m.by_type("IfcProduct")):
+            errors.append(f"{label}: ifc has 0 IfcProduct entities")
+        bad_pts = sum(
+            1 for pt in m.by_type("IfcCartesianPoint")
+            if any(isinstance(v, float) and not math.isfinite(v) for v in (getattr(pt, "Coordinates", None) or ()))
+        )
+        if bad_pts:
+            errors.append(f"{label}: ifc has {bad_pts} IfcCartesianPoint(s) with NaN/Inf coordinates")
         try:
             import ifcopenshell.validate
             vlog = ifcopenshell.validate.json_logger()
@@ -850,11 +1076,34 @@ def audit_dxf_file(fp, label, errors, details=None):
     try:
         import ezdxf
         d = ezdxf.readfile(str(fp))
-        n = len(d.modelspace())
+        msp = d.modelspace()
+        n = len(msp)
         if details is not None:
             details["entities"] = n
+            details["layers"] = len(d.layers)
         if n == 0:
             errors.append(f"{label}: dxf has 0 modelspace entities")
+            return
+        aud = d.audit()
+        if aud.has_errors:
+            errors.append(f"{label}: dxf audit errors ({len(aud.errors)}): {'; '.join(str(e)[:100] for e in aud.errors[:4])}")
+        phs, nonfin = [], 0
+        for ent in msp:
+            dxft = ent.dxftype()
+            if dxft in ("TEXT", "MTEXT"):
+                txt = (ent.dxf.text if dxft == "TEXT" else ent.plain_text()).strip()
+                if txt and PH_RE.match(txt):
+                    phs.append(txt)
+            for attr in ("start", "end", "center", "insert"):
+                if ent.dxf.hasattr(attr):
+                    pt = ent.dxf.get(attr)
+                    if any(isinstance(c, float) and not math.isfinite(c) for c in pt):
+                        nonfin += 1
+                        break
+        if nonfin:
+            errors.append(f"{label}: dxf has {nonfin} entity/entities with NaN/Inf coordinates")
+        if phs:
+            errors.append(f"{label}: dxf has unresolved placeholders {', '.join(phs[:5])}")
     except ImportError:
         txt = pathlib.Path(fp).read_text(encoding="utf-8", errors="replace")
         if "EOF" not in txt or "SECTION" not in txt:
@@ -915,11 +1164,7 @@ for raw in paths:
                                     fp.write_bytes(zf.read(info.filename))
                                     audit_ifc_file(fp, f"zip:{info.filename}", item["errors"])
                             elif mext == ".csv":
-                                rows = [r for r in csv.reader(io.StringIO(zf.read(info.filename).decode("utf-8", errors="replace"))) if any(c.strip() for c in r)]
-                                if not rows:
-                                    item["errors"].append(f"zip:{info.filename}: csv has 0 non-empty rows")
-                                elif any(PH_RE.match(c.strip()) for r in rows for c in r):
-                                    item["errors"].append(f"zip:{info.filename}: csv contains unresolved placeholders")
+                                audit_csv_bytes(zf.read(info.filename), f"zip:{info.filename}", item["errors"])
                             elif mext == ".pdf":
                                 if zf.read(info.filename)[:5] != b"%PDF-":
                                     item["errors"].append(f"zip member {info.filename} invalid pdf header")
@@ -964,6 +1209,8 @@ for raw in paths:
                     audit_ifc_file(p, p.name, item["errors"], item["details"])
                 elif ext == ".dxf":
                     audit_dxf_file(p, p.name, item["errors"], item["details"])
+                elif ext == ".csv":
+                    audit_csv_bytes(p.read_bytes(), p.name, item["errors"])
                 elif ext == ".xlsx":
                     audit_xlsx_bytes(p.read_bytes(), p.name, item["errors"])
                 elif ext == ".docx":
@@ -989,13 +1236,17 @@ import json, os
 
 wd = os.environ.get("PLE_WORKDIR", os.getcwd())
 init = json.loads(os.environ.get("PLE_INIT_SNAP", "{}"))
-roots = [wd]
-for extra in ("/filesystem", "/app/output", "/app/files"):
-    if os.path.isdir(extra) and extra not in roots:
-        roots.append(extra)
+roots = []
+seen_roots = set()
+for cand in (wd, "/workspace", "/filesystem", "/app/output", "/app/files"):
+    if os.path.isdir(cand):
+        rp = os.path.realpath(cand)
+        if rp not in seen_roots:
+            seen_roots.add(rp)
+            roots.append(cand)
 
 changed = []
-seen = set()
+seen_real = set()
 for root in roots:
     for dp, dns, fns in os.walk(root):
         dns[:] = [d for d in sorted(dns) if d not in (".git", "__pycache__", "node_modules", ".venv")]
@@ -1003,9 +1254,10 @@ for root in roots:
             if fn.startswith("_ple_") or fn.startswith("."):
                 continue
             full = os.path.join(dp, fn)
-            if full in seen:
+            rp = os.path.realpath(full)
+            if rp in seen_real:
                 continue
-            seen.add(full)
+            seen_real.add(rp)
             try:
                 st = os.stat(full)
                 prev = init.get(full)
@@ -1077,7 +1329,12 @@ try:
     try:
         from PIL import Image
         im = Image.open(io.BytesIO(img_bytes))
-        if im.mode not in ("RGB", "L"):
+        if im.mode in ("RGBA", "LA") or (im.mode == "P" and "transparency" in im.info):
+            rgba = im.convert("RGBA")
+            bg = Image.new("RGB", rgba.size, (255, 255, 255))
+            bg.paste(rgba, mask=rgba.split()[3])
+            im = bg
+        elif im.mode not in ("RGB", "L"):
             im = im.convert("RGB")
         if crop_raw:
             box = json.loads(crop_raw)

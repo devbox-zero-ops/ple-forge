@@ -52,16 +52,20 @@ DIRECT_MCP_CHARS = 40_000
 MAX_TOOLS = 120
 KEEP_RECENT_RESULTS = 12
 MAX_LIVE_IMAGES = 3
+IMAGE_PRUNE_TRIGGER = 8
 MAX_CONCURRENT_TOOLS = 6
 COMPACT_COOLDOWN_TURNS = 8
 CUT_KEEP = 1000
 WRAP_UP_SEC = 210
 MIN_VERIFY_SEC = 180
 MAX_PREFINISH_REPAIRS = 3
+MAX_EMPTY_NUDGES = 3
 
 MUTATING_MCP_RE = re.compile(
     r"(?:^|[_-])(create|add|new|insert|post|put|patch|update|edit|set|write|"
-    r"delete|remove|rm|drop|send|reply|submit|approve|reject|close|assign|move|upload)(?:[_-]|$)",
+    r"delete|remove|rm|drop|send|reply|submit|approve|reject|close|assign|move|upload|"
+    r"execute|run|save|commit|publish|merge|mark|archive|rename|copy|share|invite|"
+    r"book|schedule|cancel|revoke|flush|reset|clear|replace|append|mkdir|touch|chmod)(?:[_-]|$)",
     re.I,
 )
 
@@ -92,8 +96,8 @@ SOLVER_SYSTEM = """You are PLE-Forge, a licensed-grade autonomous physical engin
 Your tools act inside the container (`bash` starts in {workdir}, plus `read_file`, `view_image`, `write_file`, `edit_file`{mcp_clause}).
 
 MANDATORY ENGINEERING PROTOCOL:
-1. DOCUMENT GOVERNANCE FIRST: Before calculating anything, inspect the workspace inventory and ALL correspondence (`.eml`, RFIs, addenda, memos) and project criteria/specs. Identify which revision governs and ignore superseded revisions. Batch independent reads or write one Python inspection script under `/tmp/` to extract key sections from multiple PDFs/spreadsheets/CAD files in a single turn instead of reading one file per turn.
-2. TWO-STAGE VISUAL INSPECTION OF DRAWINGS & SCHEMATICS: Whenever the project includes engineering drawings, plans, sections, schedules, or schematics (`.png`, `.jpg`, `.pdf`), ALWAYS inspect the full sheet first via `view_image(path)` and then zoom into dense callout zones (plan grid, plan notes, schedules, title/revision block) using normalized `crop=[x0, y0, x1, y1]` — NEVER guess blurry callouts, grid letters, or revision dates from a downscaled overview.
+1. DOCUMENT GOVERNANCE & BATCHING FIRST: The Workspace Snapshot below already lists workspace files — do NOT waste Turn 1 running `ls`/`find` on already-listed directories. Before calculating anything, inspect ALL correspondence (`.eml`, RFIs, addenda, memos) and governing criteria/specs to identify which revision governs and ignore superseded revisions. Batch independent tool calls in parallel (up to 6 per turn) or write one Python inspection script under `/tmp/` to extract key sections from multiple PDFs/spreadsheets/CAD files in a single turn instead of reading one file per turn.
+2. TWO-STAGE PARALLEL VISUAL INSPECTION OF DRAWINGS & SCHEMATICS: Whenever the project includes engineering drawings, plans, sections, schedules, or schematics (`.png`, `.jpg`, `.pdf`), batch independent `view_image(path)` calls in parallel (4-6 sheets per turn, not 1 per turn!) to survey full sheets quickly while preserving KV prefix cache. Record exact dimensions, schedules, and coordinates in your notes or `/tmp/` immediately after viewing, then zoom into dense callout zones (plan grid, notes, schedules, title/revision block) using normalized `crop=[x0, y0, x1, y1]` — NEVER guess blurry callouts, grid letters, or revision dates from a downscaled overview.
 3. HARD CONSTRAINTS BEFORE OPTIMIZATION (G = 1 GATE): Many tasks score `0.4*p + 0.6*G*O'` where breaking ANY single hard safety, code, clearance, or schema constraint sets G = 0 and forfeits 60% of the score. List every hard constraint first and verify ALL of them programmatically with Python (`scipy`, `numpy`, `ifcopenshell`, `ezdxf`, `shapely`, `pulp`, `ortools`, `z3`, `openpyxl`, `python-docx`, `pymupdf`) — NEVER rely on mental math or eyeballing drawings.
 4. EARLY COMPLETE DRAFT: Write a complete, valid first version of every required deliverable well before the deadline (aim for <= 35% of time budget), then refine, optimize cost/objective O', and verify in place. Keep temporary scratch scripts under `/tmp/` so deliverable directories stay clean.
 5. REAL BINARY FORMATS, EXCEL CACHING & ISOLATED SCRIPT TESTING:
@@ -477,6 +481,7 @@ class OpenAICompatClient:
                             status_code=resp.status_code,
                             retry_after_sec=_parse_retry_after(resp.headers, body),
                         )
+                    saw_finish = False
                     async for line in resp.aiter_lines():
                         if not line or not line.startswith("data:"):
                             continue
@@ -484,12 +489,34 @@ class OpenAICompatClient:
                         if data == "[DONE]":
                             break
                         try:
-                            chunks.append(json.loads(data))
+                            obj = json.loads(data)
                         except ValueError:
                             continue
+                        if isinstance(obj, dict) and obj.get("error"):
+                            err = obj["error"]
+                            emsg = err.get("message", str(err)) if isinstance(err, dict) else str(err)
+                            ecode = err.get("code") if isinstance(err, dict) else None
+                            status_c = int(ecode) if isinstance(ecode, int) and ecode >= 400 else None
+                            raise ModelAPIError(
+                                f"mid-stream error: {emsg[:400]}",
+                                status_code=status_c,
+                                retry_after_sec=_parse_retry_after(resp.headers, str(err)),
+                            )
+                        if isinstance(obj, dict):
+                            for ch in obj.get("choices") or []:
+                                if isinstance(ch, dict) and ch.get("finish_reason"):
+                                    saw_finish = True
+                            chunks.append(obj)
                 if not chunks:
                     raise ModelAPIError("stream ended with no chunks")
-                return _merge_stream_chunks(chunks)
+                reply = _merge_stream_chunks(chunks)
+                if (
+                    not saw_finish
+                    and not reply.message.get("tool_calls")
+                    and not (reply.message.get("content") or "").strip()
+                ):
+                    raise ModelAPIError("stream ended prematurely without finish_reason", status_code=None)
+                return reply
 
             resp = await self._client.post(url, headers=headers, json=payload)
             if resp.status_code >= 400:
@@ -552,7 +579,7 @@ BASE_TOOLS: list[dict[str, Any]] = [
     ),
     _make_tool(
         "view_image",
-        "Visually inspect a PNG/JPG drawing, rendered CAD image, or specific PDF page (with optional normalized crop [x0,y0,x1,y1] in 0..1 to zoom into dense callouts).",
+        "Visually inspect a PNG/JPG drawing, rendered CAD image, or specific PDF page (batch 4-6 independent sheets in parallel; use normalized crop [x0,y0,x1,y1] in 0..1 to zoom into dense callouts).",
         ["path"],
         path={"type": "string"},
         page={"type": "integer", "description": "1-based PDF page number (default 1; ignored for PNG/JPG)."},
@@ -561,7 +588,7 @@ BASE_TOOLS: list[dict[str, Any]] = [
             "items": {"type": "number"},
             "description": "Optional normalized [x0, y0, x1, y1] box in [0, 1] to zoom into a region.",
         },
-        max_dim={"type": "integer", "description": "Max width/height in pixels (default 2000)."},
+        max_dim={"type": "integer", "description": "Max width/height in pixels (default 1600 full sheet, 2000 cropped; max 2400)."},
     ),
     _make_tool(
         "write_file",
@@ -587,9 +614,12 @@ READ_ONLY_TOOLS = BASE_TOOLS[:3]
 MCP_CATALOG_TOOLS: list[dict[str, Any]] = [
     _make_tool(
         "mcp_find",
-        "Search the task's MCP tool catalog by keyword to inspect names and JSON schemas.",
+        "Search or paginate the task's MCP tool catalog by keyword and/or server name to inspect tool names and JSON schemas.",
         ["query"],
-        query={"type": "string"},
+        query={"type": "string", "description": "Keyword(s) to match (empty string lists tools)."},
+        server={"type": "string", "description": "Optional exact or partial MCP server name filter."},
+        offset={"type": "integer", "description": "Pagination offset (default 0)."},
+        limit={"type": "integer", "description": "Max tools returned per page (default 25, max 50)."},
     ),
     _make_tool(
         "mcp_call",
@@ -618,26 +648,51 @@ class MCPHub:
     def __init__(self) -> None:
         self.clients: dict[str, taskbridge.MCPClient] = {}
         self.catalog: list[tuple[str, dict[str, Any]]] = []
+        self.tool_schemas: dict[tuple[str, str], dict[str, Any]] = {}
+        self.server_tool_counts: dict[str, int] = {}
         self.direct_map: dict[str, tuple[str, str]] = {}
         self.mode: str = "none"  # none | direct | catalog
         self.direct_tools: list[dict[str, Any]] = []
 
     async def connect(self, session: taskbridge.Session) -> None:
-        for srv in session.mcp_servers:
-            name = str(srv.get("name") or "apps")
-            url = str(srv.get("url") or "")
-            if not url:
+        servers = [
+            (str(srv.get("name") or "apps"), str(srv.get("url") or ""))
+            for srv in session.mcp_servers
+            if str(srv.get("url") or "")
+        ]
+        if not servers:
+            self.mode = "none"
+            return
+
+        async def _connect_one(
+            name: str, url: str
+        ) -> tuple[str, taskbridge.MCPClient | None, list[dict[str, Any]]]:
+            last_exc: Exception | None = None
+            for attempt in range(3):
+                client = taskbridge.MCPClient(session, url, client="ple-forge")
+                try:
+                    await client.initialize()
+                    tools = await client.list_tools()
+                    return name, client, [t for t in tools if isinstance(t, dict) and t.get("name")]
+                except Exception as exc:
+                    last_exc = exc
+                    if attempt < 2:
+                        await asyncio.sleep(0.5 * (attempt + 1))
+            await session.log(f"mcp init failed for {name} after 3 attempts: {last_exc}")
+            return name, None, []
+
+        results = await asyncio.gather(*(_connect_one(n, u) for n, u in servers))
+        for name, client, tools in results:
+            if client is None:
                 continue
-            client = taskbridge.MCPClient(session, url, client="ple-forge")
-            try:
-                await client.initialize()
-                tools = await client.list_tools()
-                self.clients[name] = client
-                for t in tools:
-                    if isinstance(t, dict) and t.get("name"):
-                        self.catalog.append((name, t))
-            except Exception as exc:
-                await session.log(f"mcp init failed for {name}: {exc}")
+            self.clients[name] = client
+            self.server_tool_counts[name] = len(tools)
+            for t in tools:
+                self.catalog.append((name, t))
+                self.tool_schemas[(name, str(t["name"]))] = t.get("inputSchema") or {
+                    "type": "object",
+                    "properties": {},
+                }
 
         if not self.catalog:
             self.mode = "none"
@@ -672,23 +727,95 @@ class MCPHub:
         else:
             self.mode = "catalog"
 
-    def find(self, query: str) -> str:
+    def summary_markdown(self) -> str:
+        if not self.server_tool_counts:
+            return ""
+        parts = [f"`{srv}` ({cnt})" for srv, cnt in sorted(self.server_tool_counts.items())]
+        hint = (
+            "Use `mcp_find(query, server=...)` to inspect schemas and `mcp_call(server, tool, arguments)` to invoke."
+            if self.mode == "catalog"
+            else "Direct `<server>__<tool>` tools are attached."
+        )
+        return f"- Connected MCP servers ({self.mode} mode, {len(self.catalog)} tools): {', '.join(parts)}. {hint}"
+
+    def find(
+        self,
+        query: str,
+        *,
+        server: str = "",
+        offset: int = 0,
+        limit: int = 25,
+    ) -> str:
+        srv_filter = server.strip().lower()
         terms = [w.lower() for w in re.split(r"\s+", query.strip()) if w]
+        pool = [
+            (srv, t)
+            for srv, t in self.catalog
+            if not srv_filter or srv_filter in srv.lower()
+        ]
         hits = []
-        for srv, t in self.catalog:
+        for srv, t in pool:
             hay = f"{srv} {t.get('name', '')} {t.get('description', '')}".lower()
             if not terms or all(term in hay for term in terms):
                 hits.append({"server": srv, **t})
-        return clip_text(json.dumps(hits[:25], indent=2))
+        # Fallback to OR-term matching if strict AND yields zero matches
+        if not hits and len(terms) > 1:
+            for srv, t in pool:
+                hay = f"{srv} {t.get('name', '')} {t.get('description', '')}".lower()
+                if any(term in hay for term in terms):
+                    hits.append({"server": srv, **t})
+        off = max(0, int(offset))
+        lim = max(1, min(int(limit), 50))
+        page = hits[off : off + lim]
+        payload = {
+            "total_matches": len(hits),
+            "offset": off,
+            "returned": len(page),
+            "has_more": (off + len(page)) < len(hits),
+            "tools": page,
+        }
+        return clip_text(json.dumps(payload, indent=2, ensure_ascii=False))
 
     async def call(
         self, server: str, tool_name: str, arguments: dict[str, Any]
     ) -> str:
         client = self.clients.get(server)
         if client is None:
-            return f"error: unknown MCP server {server!r}"
-        res = await client.call_tool(tool_name, arguments)
-        return clip_text(json.dumps(res, ensure_ascii=False))
+            avail = ", ".join(sorted(self.clients.keys())) or "none"
+            return f"error: unknown MCP server {server!r} (connected: {avail})"
+        is_mutating = bool(MUTATING_MCP_RE.search(tool_name))
+        reinitialized = False
+        for attempt in range(3):
+            try:
+                res = await client.call_tool(tool_name, arguments)
+                return clip_text(json.dumps(res, ensure_ascii=False))
+            except (taskbridge.MCPError, taskbridge.TaskError) as exc:
+                msg = str(exc)
+                low = msg.lower()
+                # Re-initialize once if server rejected a stale Mcp-Session-Id
+                if (
+                    not reinitialized
+                    and ("session" in low or "http 404" in low or "not initialized" in low)
+                ):
+                    reinitialized = True
+                    client.headers.pop("Mcp-Session-Id", None)
+                    try:
+                        await client.initialize()
+                        continue
+                    except Exception:
+                        pass
+                # Retry transient 5xx / timeout errors (only automatically for non-mutating tools)
+                transient = any(tok in low for tok in ("http 500", "http 502", "http 503", "http 504", "timed out", "timeout"))
+                if transient and not is_mutating and attempt < 2:
+                    await asyncio.sleep(1.0 * (attempt + 1))
+                    continue
+                schema_hint = ""
+                if any(tok in low for tok in ("-32602", "invalid params", "validation", "required", "unexpected keyword")):
+                    sch = self.tool_schemas.get((server, tool_name))
+                    if sch:
+                        schema_hint = f" | expected inputSchema: {json.dumps(sch, ensure_ascii=False)[:600]}"
+                return f"error: {type(exc).__name__} calling {server}.{tool_name}: {msg}{schema_hint}"
+        return f"error: MCP call {server}.{tool_name} failed after retries"
 
 
 def _fmt_size(n: int) -> str:
@@ -757,6 +884,8 @@ async def discover_workspace(
                 lines.append(f"  - `{disp}` ({_fmt_size(int(f.get('size', 0)))})")
             if len(files) > 150:
                 lines.append(f"  - ... ({len(files) - 150} more files; inspect via bash)")
+            else:
+                lines.append("- Complete file listing above — do NOT waste turns running `ls`/`find` on these directories.")
             return "\n".join(lines), snapshot
     except Exception as exc:
         await session.log(f"workspace probe skipped: {exc}")
@@ -800,7 +929,7 @@ async def run_container_prefinish_audit(
                     str(c["path"])
                     for c in changed
                     if str(c["path"]).lower().endswith(
-                        (".zip", ".xlsx", ".docx", ".pdf", ".ifc", ".dxf", ".py", ".json")
+                        (".zip", ".xlsx", ".docx", ".pdf", ".ifc", ".dxf", ".csv", ".py", ".json")
                     )
                 ][:20]
         except Exception as exc:
@@ -875,7 +1004,8 @@ async def execute_tool(
             img_path = str(args["path"])
             page_num = int(args["page"]) if args.get("page") is not None else None
             crop = args.get("crop") if isinstance(args.get("crop"), list) else None
-            max_dim = int(args.get("max_dim") or 2000)
+            default_dim = 2000 if crop else 1600
+            max_dim = int(args["max_dim"]) if args.get("max_dim") is not None else default_dim
             cmd = verifier.build_container_image_script(
                 img_path, page=page_num, crop=crop, max_dim=max_dim
             )
@@ -935,7 +1065,15 @@ async def execute_tool(
             n = await session.write_file(path, updated)
             return f"edited {path} ({count if rep_all else 1} replacement(s), {n} bytes)", None
         if name == "mcp_find":
-            return mcp.find(str(args.get("query") or "")), None
+            return (
+                mcp.find(
+                    str(args.get("query") or ""),
+                    server=str(args.get("server") or ""),
+                    offset=int(args.get("offset") or 0),
+                    limit=int(args.get("limit") or 25),
+                ),
+                None,
+            )
         if name == "mcp_call":
             tname = str(args["tool"])
             if read_only and MUTATING_MCP_RE.search(tname):
@@ -954,32 +1092,67 @@ async def execute_tool(
                 return f"error: mutating MCP tool {tool_name!r} is blocked in read-only verifier mode", None
             return await mcp.call(srv, tool_name, args), None
         return f"error: unknown tool {name!r}", None
-    except (taskbridge.TaskError, KeyError, ValueError, json.JSONDecodeError) as exc:
+    except (taskbridge.MCPError, taskbridge.TaskError, KeyError, ValueError, json.JSONDecodeError) as exc:
         return f"error: {type(exc).__name__}: {exc}", None
+
+
+def count_live_images(messages: list[dict[str, Any]]) -> int:
+    """Counts individual live `image_url` blocks currently in conversation messages."""
+    total = 0
+    for m in messages:
+        if m.get("role") == "user" and isinstance(m.get("content"), list):
+            total += sum(
+                1
+                for b in m["content"]
+                if isinstance(b, dict) and b.get("type") == "image_url"
+            )
+    return total
+
+
+def prune_old_images(
+    messages: list[dict[str, Any]], keep_images: int = MAX_LIVE_IMAGES
+) -> int:
+    """Prunes oldest base64 `image_url` blocks while keeping at most `keep_images` newest images intact.
+
+    Never truncates text tool outputs, so normal visual surveys preserve text context
+    and only invalidate KV prefix cache when hysteresis (`IMAGE_PRUNE_TRIGGER`) is crossed.
+    """
+    positions: list[tuple[int, int]] = []
+    for mi, m in enumerate(messages):
+        if m.get("role") == "user" and isinstance(m.get("content"), list):
+            for bi, b in enumerate(m["content"]):
+                if isinstance(b, dict) and b.get("type") == "image_url":
+                    positions.append((mi, bi))
+    excess = len(positions) - max(0, keep_images)
+    if excess <= 0:
+        return 0
+    to_drop = set(positions[:excess])
+    affected_msgs = sorted({mi for mi, _ in to_drop})
+    for mi in affected_msgs:
+        blocks = messages[mi]["content"]
+        new_blocks = []
+        for bi, b in enumerate(blocks):
+            if (mi, bi) in to_drop:
+                continue
+            new_blocks.append(b)
+        has_img = any(isinstance(b, dict) and b.get("type") == "image_url" for b in new_blocks)
+        if not has_img:
+            labels = [
+                b.get("text", "")
+                for b in new_blocks
+                if isinstance(b, dict) and b.get("type") == "text"
+            ]
+            messages[mi]["content"] = (
+                " ".join(labels).strip() + " [earlier image pruned to preserve token budget]"
+            )
+        else:
+            messages[mi]["content"] = new_blocks
+    return excess
 
 
 def compact_old_tool_results(messages: list[dict[str, Any]]) -> int:
     """Shortens older tool outputs and prunes older base64 images to preserve context & cost."""
-    pruned = 0
-    # 1. Prune older multimodal image_url frames beyond the most recent MAX_LIVE_IMAGES
-    img_msg_indices = [
-        i
-        for i, m in enumerate(messages)
-        if m.get("role") == "user"
-        and isinstance(m.get("content"), list)
-        and any(isinstance(b, dict) and b.get("type") == "image_url" for b in m["content"])
-    ]
-    if len(img_msg_indices) > MAX_LIVE_IMAGES:
-        for idx in img_msg_indices[:-MAX_LIVE_IMAGES]:
-            labels = [
-                b.get("text", "")
-                for b in messages[idx]["content"]
-                if isinstance(b, dict) and b.get("type") == "text"
-            ]
-            messages[idx]["content"] = (
-                " ".join(labels).strip() + " [earlier image pruned to preserve token budget]"
-            )
-            pruned += 1
+    pruned = prune_old_images(messages, keep_images=MAX_LIVE_IMAGES)
 
     # 2. Shorten older long tool outputs
     tool_indices = [
@@ -1141,25 +1314,29 @@ class PLEForgeHarness:
         max_turns: int = 220,
     ) -> str:
         prefinish_repairs = 0
+        empty_nudges = 0
         nudged_draft = False
+        force_wrap_up = False
         total_budget = session.time_left()
         sem = asyncio.Semaphore(MAX_CONCURRENT_TOOLS)
         consecutive_tool_failures = 0
+        cut_head = ""
 
         for _ in range(max_turns):
             left = session.time_left()
-            wrap_up = left is not None and left <= until_sec
+            wrap_up = force_wrap_up or (left is not None and left <= until_sec)
             if wrap_up:
-                messages.append(
-                    {
-                        "role": "user",
-                        "content": (
-                            "Time budget for this phase is reached. Stop tool"
-                            " calls and write a concise summary of deliverables"
-                            " written on disk and key results."
-                        ),
-                    }
-                )
+                if not messages or messages[-1].get("role") != "user" or "Time budget for this phase" not in str(messages[-1].get("content", "")):
+                    messages.append(
+                        {
+                            "role": "user",
+                            "content": (
+                                "Time budget for this phase is reached. Stop tool"
+                                " calls and write a concise summary of deliverables"
+                                " written on disk and key results."
+                            ),
+                        }
+                    )
             elif (
                 record_final
                 and not nudged_draft
@@ -1190,17 +1367,46 @@ class PLEForgeHarness:
                     until_sec=until_sec,
                 )
             except asyncio.TimeoutError:
-                return session.final_message or "Timed out during model call."
+                # If a normal tool-calling turn timed out at the phase boundary,
+                # switch immediately into the wrap-up summary call instead of aborting early.
+                rem_now = session.time_left()
+                if not wrap_up and (rem_now is None or rem_now > 8.0):
+                    force_wrap_up = True
+                    continue
+                return cut_head or session.final_message or "Timed out during model call."
 
             msg = dict(reply.message)
             text = (msg.get("content") or "").strip() if isinstance(msg.get("content"), str) else ""
             clean_text = _clean_final_text(text)
             tool_calls = msg.get("tool_calls") or []
-            if record_final and clean_text and (not tool_calls or not session.final_message):
-                session.final_message = clean_text
+            full_clean = f"{cut_head}\n{clean_text}".strip() if cut_head and clean_text else (cut_head or clean_text)
+            if record_final and full_clean and (not tool_calls or not session.final_message):
+                session.final_message = full_clean
             if wrap_up or not tool_calls:
                 msg.pop("tool_calls", None)
-                messages.append(msg)
+                if text or wrap_up:
+                    messages.append(msg)
+
+                # Recover from output-limit truncation or empty non-tool turns before exiting
+                if (
+                    not wrap_up
+                    and (reply.finish_reason == "length" or not clean_text)
+                    and empty_nudges < MAX_EMPTY_NUDGES
+                ):
+                    empty_nudges += 1
+                    if clean_text:
+                        cut_head = full_clean
+                    messages.append(
+                        {
+                            "role": "user",
+                            "content": (
+                                "Your reply was cut off at the output limit; continue cleanly where you stopped."
+                                if reply.finish_reason == "length"
+                                else "Continue the task and produce your deliverables or final engineering summary."
+                            ),
+                        }
+                    )
+                    continue
 
                 # Deterministic Pre-Finish Artifact Gate (explicit paths OR rubric diff gate)
                 if (
@@ -1219,6 +1425,7 @@ class PLEForgeHarness:
                     await session.log(report)
                     if not ok:
                         prefinish_repairs += 1
+                        cut_head = ""
                         messages.append(
                             {
                                 "role": "user",
@@ -1232,8 +1439,10 @@ class PLEForgeHarness:
                             }
                         )
                         continue
-                return clean_text or text
+                return full_clean or text
 
+            empty_nudges = 0
+            cut_head = ""
             messages.append(msg)
 
             async def _run_one(tc: dict[str, Any]) -> tuple[str, str, dict[str, Any] | None]:
@@ -1299,16 +1508,15 @@ class PLEForgeHarness:
                     blocks.append({"type": "text", "text": f"[Visual inspection: {att['label']}]"})
                     blocks.append({"type": "image_url", "image_url": {"url": att["data_url"]}})
                 messages.append({"role": "user", "content": blocks})
-                # Keep live image count bounded so vision calls stay Pareto-efficient
-                img_count = sum(
-                    1
-                    for m in messages
-                    if m.get("role") == "user"
-                    and isinstance(m.get("content"), list)
-                    and any(isinstance(b, dict) and b.get("type") == "image_url" for b in m["content"])
-                )
-                if img_count > MAX_LIVE_IMAGES:
-                    compact_old_tool_results(messages)
+                # Hysteresis image pruning: keep up to IMAGE_PRUNE_TRIGGER live images
+                # so standard multi-sheet drawing surveys never shatter KV prefix cache,
+                # and prune ONLY old image blocks (never text tool outputs) when exceeded.
+                if count_live_images(messages) > IMAGE_PRUNE_TRIGGER:
+                    pruned_imgs = prune_old_images(messages, keep_images=MAX_LIVE_IMAGES)
+                    if pruned_imgs > 0:
+                        await session.log(
+                            f"pruned {pruned_imgs} older image(s) (hysteresis trigger={IMAGE_PRUNE_TRIGGER} -> keep={MAX_LIVE_IMAGES})"
+                        )
 
         return session.final_message or "Reached max turns."
 
@@ -1325,6 +1533,10 @@ class PLEForgeHarness:
         else:
             probe_md = f"workdir: `{session.workdir}`"
             initial_snapshot = None
+
+        mcp_summary = mcp.summary_markdown()
+        if mcp_summary:
+            probe_md = f"{probe_md}\n{mcp_summary}"
 
         if mcp.mode == "direct":
             solver_tools = BASE_TOOLS + mcp.direct_tools
@@ -1447,7 +1659,7 @@ class PLEForgeHarness:
             100.0 * self.total_cache_read_tokens / max(self.total_input_tokens, 1)
         )
         await session.log(
-            f"PLE-Forge v2.5 finished: calls={self.total_calls} "
+            f"PLE-Forge v2.6 finished: calls={self.total_calls} "
             f"cache_hit={cache_pct:.1f}% est_cost_usd=${self.total_cost_usd:.4f}"
         )
         return summary or session.final_message

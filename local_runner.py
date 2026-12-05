@@ -312,7 +312,13 @@ def _handle_request(
                 init_snap = json.loads(json.loads(snap_raw))
                 changed = []
                 for p in sorted(sandbox_dir.rglob("*")):
-                    if not p.is_file() or p.name.startswith("_ple_") or p.name.startswith("."):
+                    if (
+                        not p.is_file()
+                        or p.name.startswith("_ple_")
+                        or p.name.startswith(".")
+                        or "__pycache__" in p.parts
+                        or p.suffix == ".pyc"
+                    ):
                         continue
                     rel = p.relative_to(sandbox_dir).as_posix()
                     posix_p = f"{workdir.rstrip('/')}/{rel}"
@@ -330,7 +336,7 @@ def _handle_request(
             if "PLE_WORKDIR=" in cmd and "python3 -c" in cmd:
                 files = []
                 for p in sorted(sandbox_dir.rglob("*")):
-                    if not p.is_file():
+                    if not p.is_file() or "__pycache__" in p.parts or p.suffix == ".pyc":
                         continue
                     rel = p.relative_to(sandbox_dir).as_posix()
                     st = p.stat()
@@ -378,7 +384,12 @@ def _handle_request(
                         doc.close()
                     else:
                         im = Image.open(target)
-                    if im.mode not in ("RGB", "L"):
+                    if im.mode in ("RGBA", "LA") or (im.mode == "P" and "transparency" in im.info):
+                        rgba = im.convert("RGBA")
+                        bg = Image.new("RGB", rgba.size, (255, 255, 255))
+                        bg.paste(rgba, mask=rgba.split()[3])
+                        im = bg
+                    elif im.mode not in ("RGB", "L"):
                         im = im.convert("RGB")
                     if crop_s:
                         box = json.loads(crop_s)
@@ -472,6 +483,8 @@ def _handle_request(
                     def _shadow_py(m: re.Match[str]) -> str:
                         py_path_str = m.group(1)
                         p = pathlib.Path(py_path_str)
+                        if not p.is_absolute():
+                            p = sandbox_dir / py_path_str
                         if p.is_file():
                             try:
                                 src = p.read_text(encoding="utf-8", errors="replace")
@@ -485,7 +498,7 @@ def _handle_request(
                         return py_path_str
 
                     exec_cmd = re.sub(
-                        rf"({re.escape(tmp_posix)}/[^\s'\";&|]+\.py|{re.escape(sb_posix)}/[^\s'\";&|]+\.py)",
+                        rf"({re.escape(tmp_posix)}/[^\s'\";&|]+\.py|{re.escape(sb_posix)}/[^\s'\";&|]+\.py|(?<=[\s'\"])(?:[A-Za-z0-9._-]+/)*[A-Za-z0-9._-]+\.py(?=$|[\s'\";&|]))",
                         _shadow_py,
                         exec_cmd,
                     )
@@ -546,10 +559,20 @@ def _handle_request(
             body = base64.b64decode(msg.get("body_b64") or b"")
             req_json = json.loads(body.decode("utf-8")) if body else {}
             resp_json = mcp_handler(msg["url"], req_json)
-            resp_bytes = json.dumps(resp_json).encode("utf-8")
+            status = 200
+            if isinstance(resp_json, dict) and "__http_status__" in resp_json:
+                status = int(resp_json["__http_status__"])
+                body_payload = resp_json.get("__body__", resp_json)
+                resp_bytes = (
+                    body_payload.encode("utf-8")
+                    if isinstance(body_payload, str)
+                    else json.dumps(body_payload).encode("utf-8")
+                )
+            else:
+                resp_bytes = json.dumps(resp_json).encode("utf-8")
             return {
                 "ok": True,
-                "status": 200,
+                "status": status,
                 "headers": {
                     "content-type": "application/json",
                     "mcp-session-id": "sim-session-1",
