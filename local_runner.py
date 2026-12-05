@@ -297,8 +297,15 @@ def _handle_request(
             exec_cmd = cmd
             if os.name == "nt":
                 sb_posix = sandbox_dir.resolve().as_posix()
-                wd_clean = (workdir or "/app").rstrip("/")
-                exec_cmd = exec_cmd.replace(wd_clean + "/", sb_posix + "/").replace(wd_clean, sb_posix)
+                wd_clean = (workdir or "").rstrip("/")
+                if wd_clean and wd_clean != "/":
+                    exec_cmd = exec_cmd.replace(wd_clean + "/", sb_posix + "/").replace(wd_clean, sb_posix)
+                else:
+                    for top in ("filesystem", "app", "workspace"):
+                        if (sandbox_dir / top).exists():
+                            exec_cmd = exec_cmd.replace(f"/{top}/", f"{sb_posix}/{top}/").replace(
+                                f"'/{top}'", f"'{sb_posix}/{top}'"
+                            ).replace(f'"/{top}"', f'"{sb_posix}/{top}"')
                 exec_cmd = exec_cmd.replace("python3 ", f'"{sys.executable}" ')
             proc = subprocess.run(
                 exec_cmd,

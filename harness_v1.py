@@ -1014,6 +1014,7 @@ class PLEForgeHarness:
         nudged_draft = False
         total_budget = session.time_left()
         sem = asyncio.Semaphore(MAX_CONCURRENT_TOOLS)
+        consecutive_tool_failures = 0
 
         for _ in range(max_turns):
             left = session.time_left()
@@ -1122,7 +1123,15 @@ class PLEForgeHarness:
                 batch_results = [await _run_one(tool_calls[0])]
 
             attached_images: list[dict[str, Any]] = []
+            batch_all_failed = True
             for tc_id, result_str, img_att in batch_results:
+                is_err = (
+                    result_str.startswith("error:")
+                    or "[exit_code=" in result_str
+                    and "[exit_code=0]" not in result_str
+                )
+                if not is_err:
+                    batch_all_failed = False
                 messages.append(
                     {
                         "role": "tool",
@@ -1132,6 +1141,18 @@ class PLEForgeHarness:
                 )
                 if img_att is not None:
                     attached_images.append(img_att)
+
+            if batch_all_failed and batch_results:
+                consecutive_tool_failures += 1
+            else:
+                consecutive_tool_failures = 0
+
+            if consecutive_tool_failures >= 3 and messages[-1]["role"] == "tool":
+                messages[-1]["content"] += (
+                    f"\n[LOOP-BREAKER WARNING: {consecutive_tool_failures} consecutive failing tool turns. "
+                    "Stop retrying the same inline command! Read the exact error message, inspect pwd/files, "
+                    "or write a clean .py script via write_file instead of inline shell quoting.]"
+                )
 
             if left is not None and messages[-1]["role"] == "tool":
                 rem_min = max(0, int((session.time_left() or 0) // 60))

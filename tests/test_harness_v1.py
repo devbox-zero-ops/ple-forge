@@ -1002,3 +1002,61 @@ def test_zip_dxf_and_csv_deep_audit(tmp_path: pathlib.Path) -> None:
     fg = verifier.audit_local_file(good_zip)
     assert fg.ok, fg.errors
 
+
+def test_repeated_tool_failure_loop_breaker(tmp_path: pathlib.Path) -> None:
+    """Verifies PLE-Forge v2.4 injects a loop-breaker hint after 3 consecutive failing tool turns."""
+    bad_call = {
+        "id": "tc_fail",
+        "type": "function",
+        "function": {
+            "name": "read_file",
+            "arguments": json.dumps({"path": "/app/nonexistent_file.txt"}),
+        },
+    }
+    llm = ScriptedLLM(
+        [
+            harness_v1.ModelReply(
+                message={"role": "assistant", "content": None, "tool_calls": [{**bad_call, "id": "f1"}]},
+                finish_reason="tool_calls",
+                input_tokens=100,
+                output_tokens=20,
+            ),
+            harness_v1.ModelReply(
+                message={"role": "assistant", "content": None, "tool_calls": [{**bad_call, "id": "f2"}]},
+                finish_reason="tool_calls",
+                input_tokens=120,
+                output_tokens=20,
+            ),
+            harness_v1.ModelReply(
+                message={"role": "assistant", "content": None, "tool_calls": [{**bad_call, "id": "f3"}]},
+                finish_reason="tool_calls",
+                input_tokens=140,
+                output_tokens=20,
+            ),
+            harness_v1.ModelReply(
+                message={"role": "assistant", "content": "Diagnosed missing file and stopped cleanly."},
+                finish_reason="stop",
+                input_tokens=180,
+                output_tokens=25,
+            ),
+        ]
+    )
+    sim = asyncio.run(
+        local_runner.run_local_protocol_session(
+            instruction="Check workspace status.",
+            sandbox_dir=tmp_path,
+            llm_client=llm,
+            config=harness_v1.HarnessConfig(
+                model_name="gemini-4-neon",
+                enable_workspace_probe=False,
+                enable_prefinish_gate=False,
+                max_verify_rounds=0,
+            ),
+        )
+    )
+    assert sim.error_message is None
+    last_seen = llm.seen_messages[-1]
+    tool_msgs = [m["content"] for m in last_seen if m.get("role") == "tool"]
+    assert any("LOOP-BREAKER WARNING" in c for c in tool_msgs), tool_msgs
+
+
