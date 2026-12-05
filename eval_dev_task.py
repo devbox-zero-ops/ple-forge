@@ -45,12 +45,13 @@ def load_api_creds(provider: str) -> tuple[str, str]:
     return "https://openrouter.ai/api/v1", str(tok).strip()
 
 
-def detect_mount_and_workdir(dockerfile_path: pathlib.Path) -> tuple[str, str]:
-    """Parses COPY destination & WORKDIR from an official task Dockerfile."""
+def detect_mount_and_workdir(dockerfile_path: pathlib.Path) -> tuple[str, str, dict[str, str]]:
+    """Parses COPY destination, WORKDIR, and `ln -s` aliases from an official task Dockerfile."""
     mount_root = "/filesystem"
     workdir = "/filesystem"
+    aliases: dict[str, str] = {}
     if not dockerfile_path.is_file():
-        return mount_root, workdir
+        return mount_root, workdir, aliases
     text = dockerfile_path.read_text(encoding="utf-8", errors="replace")
     m_copy = re.search(r"^\s*COPY\s+filesystem/\s+(/[^\s]+)", text, re.M)
     if m_copy:
@@ -58,7 +59,12 @@ def detect_mount_and_workdir(dockerfile_path: pathlib.Path) -> tuple[str, str]:
     m_wd = re.search(r"^\s*WORKDIR\s+(/[^\s]+)", text, re.M)
     if m_wd:
         workdir = m_wd.group(1).rstrip("/")
-    return mount_root, workdir
+    for m_ln in re.finditer(r"\bln\s+-s(?:fn)?\s+(/[^\s;&|]+)\s+(/[^\s;&|]+)", text):
+        src_p = m_ln.group(1).rstrip("/")
+        dst_p = m_ln.group(2).rstrip("/")
+        if src_p and dst_p and src_p != dst_p:
+            aliases[dst_p] = src_p
+    return mount_root, workdir, aliases
 
 
 async def run_dev_task(
@@ -73,7 +79,7 @@ async def run_dev_task(
     if not instr_path.is_file():
         raise FileNotFoundError(f"Missing instruction.md in {task_dir}")
     instruction = instr_path.read_text(encoding="utf-8", errors="replace")
-    mount_root, workdir = detect_mount_and_workdir(task_dir / "environment" / "Dockerfile")
+    mount_root, workdir, path_aliases = detect_mount_and_workdir(task_dir / "environment" / "Dockerfile")
 
     src_fs = task_dir / "environment" / "filesystem"
     if not src_fs.is_dir():
@@ -86,32 +92,42 @@ async def run_dev_task(
 
     with tempfile.TemporaryDirectory(prefix=f"ple_dev_{task_dir.name}_") as td:
         sandbox_root = pathlib.Path(td)
-        # Stage filesystem contents directly at mount_root inside sandbox_root
-        mount_rel = mount_root.lstrip("/")
-        staged_fs = sandbox_root / mount_rel
-        shutil.copytree(src_fs, staged_fs)
+        # Stage filesystem contents matching the container's WORKDIR + mount_root layout
+        if workdir == mount_root:
+            staged_fs = sandbox_root
+            shutil.copytree(src_fs, staged_fs, dirs_exist_ok=True)
+            session_workdir = workdir
+        elif mount_root.startswith(workdir.rstrip("/") + "/"):
+            rel_mount = mount_root[len(workdir.rstrip("/")) + 1 :]
+            staged_fs = sandbox_root / rel_mount
+            shutil.copytree(src_fs, staged_fs)
+            session_workdir = workdir
+        else:
+            mount_rel = mount_root.lstrip("/")
+            staged_fs = sandbox_root / mount_rel
+            shutil.copytree(src_fs, staged_fs)
+            session_workdir = "/"
 
         cfg = harness_v1.HarnessConfig(
             model_name=model_name,
             model_base_url=base_url,
             model_api_key=api_key,
             reasoning_effort="low" if provider == "gemini" else "",
-            max_output_tokens=4096,
+            max_output_tokens=16384,
             enable_workspace_probe=True,
             enable_prefinish_gate=True,
             max_verify_rounds=max_verify_rounds,
             stream=True,
         )
 
-        # Pass workdir="/" so _resolve_sandbox_path maps `/filesystem/...` or `/app/files/...`
-        # directly to `sandbox_root/filesystem/...` or `sandbox_root/app/files/...`
         sim = await local_runner.run_local_protocol_session(
             instruction=instruction,
             sandbox_dir=sandbox_root,
-            workdir="/",
+            workdir=session_workdir,
             llm_client=None,
             config=cfg,
             agent_timeout_sec=timeout_sec,
+            path_aliases=path_aliases,
         )
         elapsed = round(time.monotonic() - started, 2)
 
@@ -134,10 +150,10 @@ async def run_dev_task(
                 ),
                 5,
             )
-            for m in ("gemini-4-neon", "gemini-4-hydrogen", "claude-opus-5-5", "gemma-4-26b")
+            for m in ("gemini-4-neon", "gemini-4-hydrogen", "gemini-3.8-flash", "claude-opus-5-5", "gemma-4-26b")
         }
 
-        # Find created/modified files under output/ or deliverables
+        # Find created/modified files under staged_fs
         created_outputs: list[dict[str, Any]] = []
         for p in sorted(staged_fs.rglob("*")):
             if not p.is_file():
@@ -166,6 +182,7 @@ async def run_dev_task(
             "model_name": model_name,
             "mount_root": mount_root,
             "dockerfile_workdir": workdir,
+            "path_aliases": path_aliases,
             "elapsed_sec": elapsed,
             "error_message": sim.error_message,
             "llm_calls": len(sim.usage_events),
@@ -185,6 +202,20 @@ async def run_dev_task(
             out_dir.mkdir(parents=True, exist_ok=True)
             (out_dir / "telemetry.json").write_text(
                 json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8"
+            )
+            (out_dir / "full_logs.txt").write_text(
+                "\n".join(sim.logs), encoding="utf-8"
+            )
+            compact_reqs = [
+                {
+                    "type": r.get("type"),
+                    "path": r.get("path"),
+                    "command": (str(r.get("command") or "")[:400] if r.get("type") == "exec" else None),
+                }
+                for r in sim.requests
+            ]
+            (out_dir / "requests_trace.json").write_text(
+                json.dumps(compact_reqs, ensure_ascii=False, indent=2), encoding="utf-8"
             )
         return report
 

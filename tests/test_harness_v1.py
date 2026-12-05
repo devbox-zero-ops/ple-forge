@@ -1060,3 +1060,277 @@ def test_repeated_tool_failure_loop_breaker(tmp_path: pathlib.Path) -> None:
     assert any("LOOP-BREAKER WARNING" in c for c in tool_msgs), tool_msgs
 
 
+def test_phase_budget_never_strands_verifier_window() -> None:
+    """Regression test (v2.5): solver stop reserve must never be smaller than verifier entry window."""
+    for total in (60.0, 180.0, 300.0, 360.0, 480.0, 900.0, 1800.0, 3600.0):
+        wrap, min_v, until = harness_v1.compute_phase_budgets(total, max_verify_rounds=1)
+        if until > wrap:
+            assert until >= wrap + min_v, (
+                f"Stranded verifier budget at total={total}: until={until} < wrap+min_v={wrap + min_v}"
+            )
+        wrap0, _, until0 = harness_v1.compute_phase_budgets(total, max_verify_rounds=0)
+        assert until0 == wrap0
+
+
+def test_retry_after_parsing_and_thought_tag_sanitization(tmp_path: pathlib.Path) -> None:
+    """Regression test (v2.5): parses Retry-After/retryDelay and strips <thought> tags from final_message."""
+    assert harness_v1._parse_retry_after({"Retry-After": "25"}, "") == pytest.approx(25.0)
+    assert harness_v1._parse_retry_after({}, '{"details": [{"retryDelay": "42s"}]}') == pytest.approx(42.0)
+    assert harness_v1._parse_retry_after({}, "Rate limited; please retry in 14.5s.") == pytest.approx(14.5)
+    assert harness_v1._parse_retry_after({}, "no delay here") is None
+
+    assert harness_v1._clean_final_text("<thought>internal plan</thought>\nFinal result: 42 kips.") == "Final result: 42 kips."
+    assert harness_v1._clean_final_text("<thought><thought>only thoughts</thought></thought>") == ""
+    assert harness_v1._clean_final_text("<thought>unclosed thought") == ""
+
+    # End-to-end check: raw <thought> during a tool turn must NOT become the final graded message.
+    (tmp_path / "a.txt").write_text("ok", encoding="utf-8")
+    llm = ScriptedLLM(
+        [
+            harness_v1.ModelReply(
+                message={
+                    "role": "assistant",
+                    "content": "<thought>Let me check a.txt first.</thought>",
+                    "tool_calls": [
+                        {
+                            "id": "tc_1",
+                            "type": "function",
+                            "function": {"name": "read_file", "arguments": '{"path":"/app/a.txt"}'},
+                        }
+                    ],
+                },
+                finish_reason="tool_calls",
+                input_tokens=100,
+                output_tokens=20,
+            ),
+            harness_v1.ModelReply(
+                message={
+                    "role": "assistant",
+                    "content": "<thought>Looks good.</thought>Verified /app/a.txt cleanly.",
+                },
+                finish_reason="stop",
+                input_tokens=150,
+                output_tokens=20,
+            ),
+        ]
+    )
+    sim = asyncio.run(
+        local_runner.run_local_protocol_session(
+            instruction="Check a.txt.",
+            sandbox_dir=tmp_path,
+            llm_client=llm,
+            config=harness_v1.HarnessConfig(
+                model_name="gemma-4-26b-a4b-it",
+                enable_workspace_probe=False,
+                enable_prefinish_gate=False,
+                max_verify_rounds=0,
+            ),
+        )
+    )
+    assert sim.done_message == "Verified /app/a.txt cleanly."
+    assert "<thought>" not in (sim.done_message or "")
+
+
+def test_compact_workspace_probe_and_task_md_dedup(tmp_path: pathlib.Path) -> None:
+    """Regression test (v2.5): common-root workspace compaction + zero-token task.md dedup notice."""
+    proj = tmp_path / "deep_project_folder_name"
+    (proj / "sub").mkdir(parents=True)
+    instr = "# Wind Package\n\nCompute diaphragm shear and deliver output/submission.zip."
+    (proj / "task.md").write_text(instr + "\n\n", encoding="utf-8")
+    (proj / "sub" / "criteria.txt").write_text("ASCE 7-22", encoding="utf-8")
+
+    llm = ScriptedLLM(
+        [
+            harness_v1.ModelReply(
+                message={"role": "assistant", "content": "Done."},
+                finish_reason="stop",
+                input_tokens=200,
+                output_tokens=10,
+            )
+        ]
+    )
+    sim = asyncio.run(
+        local_runner.run_local_protocol_session(
+            instruction=instr,
+            sandbox_dir=tmp_path,
+            workdir="/filesystem",
+            llm_client=llm,
+            config=harness_v1.HarnessConfig(
+                model_name="gemini-4-neon",
+                enable_workspace_probe=True,
+                enable_prefinish_gate=False,
+                max_verify_rounds=0,
+            ),
+        )
+    )
+    assert sim.error_message is None
+    user_msg = llm.seen_messages[0][1]["content"]
+    assert "Common file root: `/filesystem/deep_project_folder_name/`" in user_msg
+    assert "already included verbatim" in user_msg
+    assert "`sub/criteria.txt`" in user_msg
+
+
+def test_bash_loop_breaker_triggers_on_nonzero_exit_code(tmp_path: pathlib.Path) -> None:
+    """Regression test (v2.5): bash non-zero exit_code=1 triggers loop-breaker after 3 failing turns."""
+    bad_bash = {
+        "type": "function",
+        "function": {
+            "name": "bash",
+            "arguments": json.dumps({"command": "python3 -c \"import sys; sys.exit(1)\""}),
+        },
+    }
+    llm = ScriptedLLM(
+        [
+            harness_v1.ModelReply(
+                message={"role": "assistant", "content": None, "tool_calls": [{**bad_bash, "id": "b1"}]},
+                finish_reason="tool_calls",
+                input_tokens=100,
+                output_tokens=20,
+            ),
+            harness_v1.ModelReply(
+                message={"role": "assistant", "content": None, "tool_calls": [{**bad_bash, "id": "b2"}]},
+                finish_reason="tool_calls",
+                input_tokens=120,
+                output_tokens=20,
+            ),
+            harness_v1.ModelReply(
+                message={"role": "assistant", "content": None, "tool_calls": [{**bad_bash, "id": "b3"}]},
+                finish_reason="tool_calls",
+                input_tokens=140,
+                output_tokens=20,
+            ),
+            harness_v1.ModelReply(
+                message={"role": "assistant", "content": "Stopped retrying failing bash."},
+                finish_reason="stop",
+                input_tokens=180,
+                output_tokens=15,
+            ),
+        ]
+    )
+    sim = asyncio.run(
+        local_runner.run_local_protocol_session(
+            instruction="Run script.",
+            sandbox_dir=tmp_path,
+            llm_client=llm,
+            config=harness_v1.HarnessConfig(
+                model_name="gemini-4-neon",
+                enable_workspace_probe=False,
+                enable_prefinish_gate=False,
+                max_verify_rounds=0,
+            ),
+        )
+    )
+    assert sim.error_message is None
+    last_seen = llm.seen_messages[-1]
+    tool_msgs = [m["content"] for m in last_seen if m.get("role") == "tool"]
+    assert any("LOOP-BREAKER WARNING" in c for c in tool_msgs), tool_msgs
+
+
+def test_pricing_prefix_normalization_and_workspace_alias(tmp_path: pathlib.Path) -> None:
+    """Regression test (v2.5): suffixed model IDs match frozen pricing & /workspace alias resolves cleanly."""
+    assert verifier.normalize_model_key("gemma-4-26b-a4b-it") == "gemma-4-26b"
+    assert verifier.normalize_model_key("models/gemma-4-26b-a4b-it") == "gemma-4-26b"
+    assert verifier.estimate_cost_usd("gemma-4-26b-a4b-it", 100_000, 10_000, 50_000) == pytest.approx(
+        verifier.estimate_cost_usd("gemma-4-26b", 100_000, 10_000, 50_000), rel=1e-9
+    )
+
+    (tmp_path / "doc.txt").write_text("hello-alias", encoding="utf-8")
+    res = local_runner._handle_request(
+        {"type": "read_file", "path": "/workspace/doc.txt"},
+        tmp_path,
+        "/filesystem",
+        None,
+        path_aliases={"/workspace": "/filesystem"},
+    )
+    assert res["ok"] is True
+    import base64
+    assert base64.b64decode(res["content_b64"]).decode("utf-8") == "hello-alias"
+
+
+def test_verifier_skips_llm_when_deterministic_audit_fails(tmp_path: pathlib.Path) -> None:
+    """Regression test (v2.5): when deliverable is missing entering Stage E, skip read-only LLM verifier and repair directly."""
+    llm = ScriptedLLM(
+        [
+            # Solver Turn 1 (prefinish gate disabled to simulate solver exit with missing file)
+            harness_v1.ModelReply(
+                message={"role": "assistant", "content": "Finished analysis."},
+                finish_reason="stop",
+                input_tokens=200,
+                output_tokens=15,
+            ),
+            # Next LLM call MUST be the Solver receiving the deterministic audit report (NOT read-only Verifier!)
+            harness_v1.ModelReply(
+                message={
+                    "role": "assistant",
+                    "content": None,
+                    "tool_calls": [
+                        {
+                            "id": "tc_fix",
+                            "type": "function",
+                            "function": {
+                                "name": "write_file",
+                                "arguments": json.dumps(
+                                    {"path": "/app/output/report.json", "content": '{"ok": true}'}
+                                ),
+                            },
+                        }
+                    ],
+                },
+                finish_reason="tool_calls",
+                input_tokens=300,
+                output_tokens=30,
+            ),
+            harness_v1.ModelReply(
+                message={"role": "assistant", "content": "Created /app/output/report.json."},
+                finish_reason="stop",
+                input_tokens=350,
+                output_tokens=15,
+            ),
+        ]
+    )
+    sim = asyncio.run(
+        local_runner.run_local_protocol_session(
+            instruction="Produce /app/output/report.json.",
+            sandbox_dir=tmp_path,
+            llm_client=llm,
+            config=harness_v1.HarnessConfig(
+                model_name="gemini-4-neon",
+                enable_workspace_probe=False,
+                enable_prefinish_gate=False,
+                max_verify_rounds=1,
+            ),
+        )
+    )
+    assert sim.error_message is None
+    assert (tmp_path / "output" / "report.json").is_file()
+    assert any("routing directly to solver repair" in log for log in sim.logs)
+    # Only 3 total LLM calls (Turn 1 + repair write + repair summary; 0 wasted read-only verifier calls!)
+    assert len(sim.usage_events) == 3
+
+
+def test_local_runner_windows_tmp_script_reads_filesystem_path(tmp_path: pathlib.Path) -> None:
+    """Regression test (v2.5): script written to /tmp/ can open /filesystem/... paths natively under local_runner."""
+    import tempfile
+
+    (tmp_path / "sample.txt").write_text("wind-load-123", encoding="utf-8")
+    with tempfile.TemporaryDirectory() as td_tmp:
+        tmp_dir = pathlib.Path(td_tmp)
+        script_src = "print(open('/filesystem/sample.txt', encoding='utf-8').read().strip())\n"
+        (tmp_dir / "inspect_data.py").write_text(script_src, encoding="utf-8")
+        res = local_runner._handle_request(
+            {"type": "exec", "command": "python3 /tmp/inspect_data.py"},
+            tmp_path,
+            "/filesystem",
+            None,
+            tmp_dir=tmp_dir,
+            path_aliases={"/workspace": "/filesystem"},
+        )
+        assert res["ok"] is True
+        assert res["exit_code"] == 0, res
+        assert "wind-load-123" in res["output"]
+        # Original /tmp/ script must remain untouched
+        assert (tmp_dir / "inspect_data.py").read_text(encoding="utf-8") == script_src
+
+
+
+

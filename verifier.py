@@ -92,10 +92,16 @@ _TARGET_CONTEXT_RE = re.compile(
 
 
 def normalize_model_key(model_name: str) -> str:
-    """Normalizes `google-cloud/<id>` or `<id>` into a `FROZEN_PRICING` key."""
+    """Normalizes `google-cloud/<id>`, `models/<id>`, or suffixed IDs into a `FROZEN_PRICING` key."""
     key = (model_name or "").strip().lower()
     if "/" in key:
         key = key.split("/", 1)[1]
+    if key in FROZEN_PRICING:
+        return key
+    # Match longest known pricing key prefix followed by `-` or `_` (e.g., `gemma-4-26b-a4b-it` -> `gemma-4-26b`).
+    for cand in sorted(FROZEN_PRICING.keys(), key=len, reverse=True):
+        if key.startswith(cand + "-") or key.startswith(cand + "_"):
+            return cand
     return key
 
 

@@ -45,6 +45,8 @@ import verifier
 
 MAX_EFFORT_MODELS = ("claude", "glm", "gpt-6", "deepseek-v4")
 RETRY_WAITS = (5, 15, 30, 60, 120)
+TRANSIENT_RETRY_WAITS = (2, 5, 10, 20, 30)
+MAX_API_RETRIES = 8
 TOOL_RESULT_CHARS = 24_000
 DIRECT_MCP_CHARS = 40_000
 MAX_TOOLS = 120
@@ -90,7 +92,7 @@ SOLVER_SYSTEM = """You are PLE-Forge, a licensed-grade autonomous physical engin
 Your tools act inside the container (`bash` starts in {workdir}, plus `read_file`, `view_image`, `write_file`, `edit_file`{mcp_clause}).
 
 MANDATORY ENGINEERING PROTOCOL:
-1. DOCUMENT GOVERNANCE FIRST: Before calculating anything, inspect the workspace inventory and read `task.md` / project briefs plus ALL correspondence (`.eml`, RFIs, addenda, memos). Identify which revision governs and ignore superseded revisions.
+1. DOCUMENT GOVERNANCE FIRST: Before calculating anything, inspect the workspace inventory and ALL correspondence (`.eml`, RFIs, addenda, memos) and project criteria/specs. Identify which revision governs and ignore superseded revisions. Batch independent reads or write one Python inspection script under `/tmp/` to extract key sections from multiple PDFs/spreadsheets/CAD files in a single turn instead of reading one file per turn.
 2. TWO-STAGE VISUAL INSPECTION OF DRAWINGS & SCHEMATICS: Whenever the project includes engineering drawings, plans, sections, schedules, or schematics (`.png`, `.jpg`, `.pdf`), ALWAYS inspect the full sheet first via `view_image(path)` and then zoom into dense callout zones (plan grid, plan notes, schedules, title/revision block) using normalized `crop=[x0, y0, x1, y1]` — NEVER guess blurry callouts, grid letters, or revision dates from a downscaled overview.
 3. HARD CONSTRAINTS BEFORE OPTIMIZATION (G = 1 GATE): Many tasks score `0.4*p + 0.6*G*O'` where breaking ANY single hard safety, code, clearance, or schema constraint sets G = 0 and forfeits 60% of the score. List every hard constraint first and verify ALL of them programmatically with Python (`scipy`, `numpy`, `ifcopenshell`, `ezdxf`, `shapely`, `pulp`, `ortools`, `z3`, `openpyxl`, `python-docx`, `pymupdf`) — NEVER rely on mental math or eyeballing drawings.
 4. EARLY COMPLETE DRAFT: Write a complete, valid first version of every required deliverable well before the deadline (aim for <= 35% of time budget), then refine, optimize cost/objective O', and verify in place. Keep temporary scratch scripts under `/tmp/` so deliverable directories stay clean.
@@ -186,9 +188,77 @@ class ModelReply:
 class ModelAPIError(Exception):
     """HTTP or transport failure from the model endpoint."""
 
-    def __init__(self, message: str, status_code: int | None = None):
+    def __init__(
+        self,
+        message: str,
+        status_code: int | None = None,
+        retry_after_sec: float | None = None,
+    ):
         super().__init__(message)
         self.status_code = status_code
+        self.retry_after_sec = retry_after_sec
+
+
+def _clean_final_text(raw: str) -> str:
+    """Strips nested or unclosed `<thought>...</thought>` blocks emitted by some models from final prose."""
+    if not raw:
+        return ""
+    cleaned = raw
+    prev = None
+    while prev != cleaned:
+        prev = cleaned
+        cleaned = re.sub(
+            r"<thought>(?:(?!</?thought>).)*?</thought>",
+            "",
+            cleaned,
+            flags=re.S | re.I,
+        )
+    cleaned = re.sub(r"<thought>.*$", "", cleaned, flags=re.S | re.I)
+    cleaned = re.sub(r"</?thought>", "", cleaned, flags=re.I)
+    return cleaned.strip()
+
+
+def _parse_retry_after(headers: Any, body: str) -> float | None:
+    """Extracts server-requested retry delay (seconds) from Retry-After headers or JSON error bodies."""
+    if headers is not None:
+        ra = headers.get("retry-after") or headers.get("Retry-After")
+        if ra:
+            try:
+                val = float(str(ra).strip())
+                if val > 0:
+                    return val
+            except ValueError:
+                pass
+    if body:
+        m = re.search(r'"retryDelay"\s*:\s*"(\d+(?:\.\d+)?)s"', body)
+        if not m:
+            m = re.search(r"retry\s+in\s+(\d+(?:\.\d+)?)\s*s", body, re.I)
+        if m:
+            try:
+                val = float(m.group(1))
+                if val > 0:
+                    return val
+            except ValueError:
+                pass
+    return None
+
+
+def compute_phase_budgets(
+    total_sec: float | None, max_verify_rounds: int
+) -> tuple[float, float, float]:
+    """Returns `(eff_wrap_up, eff_min_verify, solver_until_sec)` with zero stranded budget."""
+    if total_sec is None:
+        eff_wrap_up = float(WRAP_UP_SEC)
+        eff_min_verify = float(MIN_VERIFY_SEC)
+        solver_until = 2400.0 if max_verify_rounds > 0 else eff_wrap_up
+        return eff_wrap_up, eff_min_verify, solver_until
+    eff_wrap_up = min(float(WRAP_UP_SEC), max(15.0, total_sec * 0.10))
+    eff_min_verify = min(float(MIN_VERIFY_SEC), max(20.0, total_sec * 0.15))
+    min_verify_window = eff_wrap_up + eff_min_verify
+    if max_verify_rounds > 0 and total_sec >= min_verify_window * 2.0:
+        verify_reserve = min(max(total_sec * 0.25, min_verify_window + 10.0), 2400.0)
+        return eff_wrap_up, eff_min_verify, verify_reserve
+    return eff_wrap_up, eff_min_verify, eff_wrap_up
 
 
 def mark_claude_cache(
@@ -405,6 +475,7 @@ class OpenAICompatClient:
                         raise ModelAPIError(
                             f"HTTP {resp.status_code}: {body[:500]}",
                             status_code=resp.status_code,
+                            retry_after_sec=_parse_retry_after(resp.headers, body),
                         )
                     async for line in resp.aiter_lines():
                         if not line or not line.startswith("data:"):
@@ -425,6 +496,7 @@ class OpenAICompatClient:
                 raise ModelAPIError(
                     f"HTTP {resp.status_code}: {resp.text[:500]}",
                     status_code=resp.status_code,
+                    retry_after_sec=_parse_retry_after(resp.headers, resp.text),
                 )
             data = resp.json()
             choice = (data.get("choices") or [{}])[0]
@@ -619,12 +691,22 @@ class MCPHub:
         return clip_text(json.dumps(res, ensure_ascii=False))
 
 
+def _fmt_size(n: int) -> str:
+    if n >= 1_048_576:
+        return f"{n / 1_048_576:.1f}MB"
+    if n >= 1024:
+        return f"{n // 1024}KB"
+    return f"{n}B"
+
+
 async def discover_workspace(
     session: taskbridge.Session, contract: verifier.DeliverableContract
 ) -> tuple[str, dict[str, tuple[int, int]]]:
     """Zero-token deterministic workspace probe executed before turn 1.
 
-    Returns (markdown_snapshot, initial_file_snapshot[path -> (size, mtime)]).
+    Uses common-prefix compaction (saving >50% tokens on deeply nested workspaces)
+    and checks whether `task.md` duplicates `session.instruction` so Turn 1 never
+    wastes a round-trip re-reading identical instructions.
     """
     cmd = verifier.build_container_probe_script(session.workdir)
     snapshot: dict[str, tuple[int, int]] = {}
@@ -636,15 +718,45 @@ async def discover_workspace(
             pkgs = data.get("python_packages") or []
             for f in files:
                 snapshot[str(f["path"])] = (int(f.get("size", 0)), int(f.get("mtime", 0)))
+
+            paths = [str(f["path"]) for f in files]
+            common_root = ""
+            if len(paths) >= 2:
+                cand = posixpath.commonpath(paths)
+                if cand and cand != "/" and all(p.startswith(cand + "/") for p in paths):
+                    common_root = cand
+            elif len(paths) == 1:
+                common_root = posixpath.dirname(paths[0])
+
             lines = [
                 f"## Workspace Snapshot (`{data.get('workdir', session.workdir)}`)",
                 f"- Files discovered: {data.get('file_count', len(files))}",
                 f"- Installed Python engineering libs: {', '.join(pkgs) or 'stdlib only'}",
             ]
-            for f in files[:60]:
-                lines.append(f"  - `{f['path']}` ({f['size']} B)")
-            if len(files) > 60:
-                lines.append(f"  - ... ({len(files) - 60} more files; inspect via bash)")
+            if common_root:
+                lines.append(f"- Common file root: `{common_root}/` (paths below are relative to this root)")
+
+            # Zero-token check: warn if task.md duplicates session.instruction verbatim
+            task_mds = [p for p in paths if posixpath.basename(p).lower() == "task.md"]
+            if task_mds and session.instruction:
+                try:
+                    t_raw = (await session.read_file(task_mds[0])).decode("utf-8", "replace")
+                    norm_inst = re.sub(r"\s+", " ", session.instruction).strip()
+                    norm_tmd = re.sub(r"\s+", " ", t_raw).strip()
+                    if norm_tmd and (norm_tmd in norm_inst or norm_inst in norm_tmd):
+                        lines.append(
+                            f"- Note: `{task_mds[0]}` is already included verbatim in the task prompt above — "
+                            "do NOT waste a turn calling `read_file` on it."
+                        )
+                except Exception:
+                    pass
+
+            for f in files[:150]:
+                fp = str(f["path"])
+                disp = fp[len(common_root) + 1 :] if common_root and fp.startswith(common_root + "/") else fp
+                lines.append(f"  - `{disp}` ({_fmt_size(int(f.get('size', 0)))})")
+            if len(files) > 150:
+                lines.append(f"  - ... ({len(files) - 150} more files; inspect via bash)")
             return "\n".join(lines), snapshot
     except Exception as exc:
         await session.log(f"workspace probe skipped: {exc}")
@@ -920,7 +1032,9 @@ class PLEForgeHarness:
         tool_choice: str,
         until_sec: float,
     ) -> ModelReply:
-        waits = iter(RETRY_WAITS)
+        rate_idx = 0
+        transient_idx = 0
+        attempts = 0
         while True:
             left = session.time_left()
             call_timeout: float | None = None
@@ -957,14 +1071,30 @@ class PLEForgeHarness:
                         await session.log(f"context overflow recovered: compacted {n} tool outputs")
                         continue
                     raise
-                wait = next(waits, None)
-                if wait is None or not (
+                retryable = (
                     exc.status_code is None
                     or exc.status_code in (408, 409, 429)
                     or exc.status_code >= 500
-                ):
+                )
+                attempts += 1
+                if not retryable or attempts > MAX_API_RETRIES:
                     raise
-                await session.log(f"retrying model error ({exc}) in {wait}s")
+                if exc.status_code == 429:
+                    if exc.retry_after_sec is not None:
+                        wait = max(1.0, min(exc.retry_after_sec + 1.0, 65.0))
+                    else:
+                        wait = float(RETRY_WAITS[min(rate_idx, len(RETRY_WAITS) - 1)])
+                    rate_idx += 1
+                else:
+                    wait = float(TRANSIENT_RETRY_WAITS[min(transient_idx, len(TRANSIENT_RETRY_WAITS) - 1)])
+                    transient_idx += 1
+                rem_after = session.time_left()
+                if rem_after is not None:
+                    avail = (rem_after - until_sec) if tool_choice != "none" else rem_after
+                    if avail <= 6.0:
+                        raise asyncio.TimeoutError()
+                    wait = min(wait, max(1.0, avail - 5.0))
+                await session.log(f"retrying model error ({exc}) in {wait:.1f}s")
                 await asyncio.sleep(wait)
                 continue
 
@@ -1064,10 +1194,10 @@ class PLEForgeHarness:
 
             msg = dict(reply.message)
             text = (msg.get("content") or "").strip() if isinstance(msg.get("content"), str) else ""
-            if record_final and text:
-                session.final_message = text
-
+            clean_text = _clean_final_text(text)
             tool_calls = msg.get("tool_calls") or []
+            if record_final and clean_text and (not tool_calls or not session.final_message):
+                session.final_message = clean_text
             if wrap_up or not tool_calls:
                 msg.pop("tool_calls", None)
                 messages.append(msg)
@@ -1102,7 +1232,7 @@ class PLEForgeHarness:
                             }
                         )
                         continue
-                return text
+                return clean_text or text
 
             messages.append(msg)
 
@@ -1127,8 +1257,13 @@ class PLEForgeHarness:
             for tc_id, result_str, img_att in batch_results:
                 is_err = (
                     result_str.startswith("error:")
-                    or "[exit_code=" in result_str
-                    and "[exit_code=0]" not in result_str
+                    or (
+                        result_str.startswith("exit_code=")
+                        and not (
+                            result_str == "exit_code=0"
+                            or result_str.startswith("exit_code=0\n")
+                        )
+                    )
                 )
                 if not is_err:
                     batch_all_failed = False
@@ -1208,20 +1343,8 @@ class PLEForgeHarness:
 
         total_sec = session.time_left()
         minutes = int(total_sec // 60) if total_sec is not None else 360
-        eff_wrap_up = (
-            min(float(WRAP_UP_SEC), max(15.0, total_sec * 0.15))
-            if total_sec is not None
-            else float(WRAP_UP_SEC)
-        )
-        eff_min_verify = (
-            min(float(MIN_VERIFY_SEC), max(20.0, total_sec * 0.20))
-            if total_sec is not None
-            else float(MIN_VERIFY_SEC)
-        )
-        verify_reserve = (
-            min(total_sec * 0.25, 2400.0)
-            if total_sec is not None and total_sec > (eff_wrap_up + eff_min_verify)
-            else eff_wrap_up
+        eff_wrap_up, eff_min_verify, verify_reserve = compute_phase_budgets(
+            total_sec, self.config.max_verify_rounds
         )
 
         sys_prompt = SOLVER_SYSTEM.format(
@@ -1259,33 +1382,39 @@ class PLEForgeHarness:
                 initial_snapshot=initial_snapshot,
                 mcp_calls_made=self.mcp_calls_made,
             )
-            v_msgs: list[dict[str, Any]] = [
-                {
-                    "role": "system",
-                    "content": VERIFIER_SYSTEM.format(workdir=session.workdir),
-                },
-                {
-                    "role": "user",
-                    "content": (
-                        f"## Task Instruction\n{session.instruction}\n\n"
-                        f"## Deterministic Audit\n{audit_report}\n\n"
-                        f"## Engineer's Summary\n{summary}"
-                    ),
-                },
-            ]
-            verdict = await self._run_loop(
-                session,
-                mcp,
-                v_msgs,
-                verifier_tools,
-                until_sec=eff_wrap_up + min(60.0, eff_min_verify * 0.5),
-                record_final=False,
-                read_only=True,
-                max_turns=30,
-            )
-            await session.log(f"verifier round {rnd + 1}: {verdict[:400]}")
-            if audit_ok and verdict.strip("*_. \r\n\t").upper() in ("", "PASS"):
-                break
+            if not audit_ok:
+                # Zero-token deterministic audit already caught missing/corrupt deliverable(s):
+                # skip read-only LLM verifier cost and hand directly back to solver to produce/repair!
+                await session.log(f"verifier round {rnd + 1}: deterministic audit failed; routing directly to solver repair")
+                verdict = audit_report
+            else:
+                v_msgs: list[dict[str, Any]] = [
+                    {
+                        "role": "system",
+                        "content": VERIFIER_SYSTEM.format(workdir=session.workdir),
+                    },
+                    {
+                        "role": "user",
+                        "content": (
+                            f"## Task Instruction\n{session.instruction}\n\n"
+                            f"## Deterministic Audit\n{audit_report}\n\n"
+                            f"## Engineer's Summary\n{summary}"
+                        ),
+                    },
+                ]
+                verdict = await self._run_loop(
+                    session,
+                    mcp,
+                    v_msgs,
+                    verifier_tools,
+                    until_sec=eff_wrap_up + min(60.0, eff_min_verify * 0.5),
+                    record_final=False,
+                    read_only=True,
+                    max_turns=30,
+                )
+                await session.log(f"verifier round {rnd + 1}: {verdict[:400]}")
+                if verdict.strip("*_. \r\n\t").upper() in ("", "PASS"):
+                    break
             if session.time_left() is not None and session.time_left() <= eff_wrap_up + 20.0:
                 break
             work_msgs.append(
@@ -1318,7 +1447,7 @@ class PLEForgeHarness:
             100.0 * self.total_cache_read_tokens / max(self.total_input_tokens, 1)
         )
         await session.log(
-            f"PLE-Forge v2 finished: calls={self.total_calls} "
+            f"PLE-Forge v2.5 finished: calls={self.total_calls} "
             f"cache_hit={cache_pct:.1f}% est_cost_usd=${self.total_cost_usd:.4f}"
         )
         return summary or session.final_message

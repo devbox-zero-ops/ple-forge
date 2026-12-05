@@ -13,11 +13,14 @@ from __future__ import annotations
 import asyncio
 import base64
 import dataclasses
+import importlib.util
 import json
 import os
 import pathlib
+import re
 import subprocess
 import sys
+import tempfile
 from typing import Any, Callable
 
 import websockets
@@ -25,6 +28,39 @@ import websockets
 import harness_v1
 import taskbridge
 import verifier
+
+_PROBE_PKGS = (
+    "numpy",
+    "scipy",
+    "sympy",
+    "pandas",
+    "openpyxl",
+    "docx",
+    "ifcopenshell",
+    "ezdxf",
+    "shapely",
+    "trimesh",
+    "fitz",
+    "pdfplumber",
+    "pypdf",
+    "pulp",
+    "ortools",
+    "z3",
+    "matplotlib",
+    "reportlab",
+)
+
+
+def _find_windows_bash() -> str | None:
+    if os.name != "nt":
+        return None
+    for cand in (
+        r"C:\Program Files\Git\bin\bash.exe",
+        r"C:\Program Files\Git\usr\bin\bash.exe",
+    ):
+        if os.path.isfile(cand):
+            return cand
+    return None
 
 
 @dataclasses.dataclass
@@ -38,12 +74,40 @@ class SimulationResult:
     requests: list[dict[str, Any]] = dataclasses.field(default_factory=list)
 
 
-def _resolve_sandbox_path(raw: str, sandbox_root: pathlib.Path, workdir: str) -> pathlib.Path:
-    """Maps a POSIX container path inside `workdir` into a local temp sandbox directory."""
+def _apply_aliases(raw: str, path_aliases: dict[str, str] | None) -> str:
+    if not path_aliases:
+        return raw
+    for alias, target in sorted(path_aliases.items(), key=lambda kv: -len(kv[0])):
+        a = alias.rstrip("/")
+        t = target.rstrip("/")
+        if raw == a:
+            return t or "/"
+        if raw.startswith(a + "/"):
+            return (t + raw[len(a) :]) if t else raw[len(a) :]
+    return raw
+
+
+def _resolve_sandbox_path(
+    raw: str,
+    sandbox_root: pathlib.Path,
+    workdir: str,
+    *,
+    tmp_dir: pathlib.Path | None = None,
+    path_aliases: dict[str, str] | None = None,
+) -> pathlib.Path:
+    """Maps a POSIX container path inside `workdir` (or `/tmp`) into a local sandbox directory."""
+    raw = _apply_aliases(raw, path_aliases)
+    if tmp_dir is not None and (raw == "/tmp" or raw.startswith("/tmp/")):
+        sub = raw[5:] if raw.startswith("/tmp/") else ""
+        target = (tmp_dir / sub).resolve()
+        tmp_resolved = tmp_dir.resolve()
+        if tmp_resolved != target and tmp_resolved not in target.parents:
+            raise ValueError(f"path escapes /tmp sandbox: {raw}")
+        return target
     wd = (workdir or "/app").rstrip("/")
     if raw == wd:
         rel = ""
-    elif raw.startswith(wd + "/"):
+    elif wd and raw.startswith(wd + "/"):
         rel = raw[len(wd) + 1 :]
     elif raw.startswith("/"):
         rel = raw.lstrip("/")
@@ -67,6 +131,7 @@ async def run_local_protocol_session(
     mcp_handler: Callable[[str, dict[str, Any]], dict[str, Any]] | None = None,
     agent_timeout_sec: int = 3600,
     cancel_after_sec: float | None = None,
+    path_aliases: dict[str, str] | None = None,
 ) -> SimulationResult:
     """Spins up a real local WebSocket server for `harness_v1` and drives it as the evaluator."""
     cfg = config or harness_v1.HarnessConfig(
@@ -95,67 +160,74 @@ async def run_local_protocol_session(
             reader.cancel()
             await h.aclose()
 
-    async with websockets.serve(
-        _serve_one, "127.0.0.1", 0, max_size=taskbridge.MAX_FRAME, ping_interval=None
-    ) as server:
-        port = server.sockets[0].getsockname()[1]
-        async with websockets.connect(
-            f"ws://127.0.0.1:{port}",
-            max_size=taskbridge.MAX_FRAME,
-            ping_interval=None,
-            proxy=None,
-        ) as ws:
-            await ws.send(
-                json.dumps(
-                    {
-                        "type": "task",
-                        "protocol": 1,
-                        "session": "local-sim-001",
-                        "instruction": instruction,
-                        "workdir": workdir,
-                        "limits": {
-                            "agent_timeout_sec": agent_timeout_sec,
-                            "exec_timeout_sec": 600,
-                            "max_output_bytes": 100_000,
-                            "max_write_bytes": 10_000_000,
-                        },
-                        "mcp_servers": mcp_servers or [],
-                    }
+    with tempfile.TemporaryDirectory(prefix="ple_sim_tmp_") as tmp_td:
+        tmp_dir = pathlib.Path(tmp_td)
+        async with websockets.serve(
+            _serve_one, "127.0.0.1", 0, max_size=taskbridge.MAX_FRAME, ping_interval=None
+        ) as server:
+            port = server.sockets[0].getsockname()[1]
+            async with websockets.connect(
+                f"ws://127.0.0.1:{port}",
+                max_size=taskbridge.MAX_FRAME,
+                ping_interval=None,
+                proxy=None,
+            ) as ws:
+                await ws.send(
+                    json.dumps(
+                        {
+                            "type": "task",
+                            "protocol": 1,
+                            "session": "local-sim-001",
+                            "instruction": instruction,
+                            "workdir": workdir,
+                            "limits": {
+                                "agent_timeout_sec": agent_timeout_sec,
+                                "exec_timeout_sec": 600,
+                                "max_output_bytes": 100_000,
+                                "max_write_bytes": 10_000_000,
+                            },
+                            "mcp_servers": mcp_servers or [],
+                        }
+                    )
                 )
-            )
 
-            cancel_task: asyncio.Task[None] | None = None
-            if cancel_after_sec is not None:
-                async def _send_cancel() -> None:
-                    await asyncio.sleep(cancel_after_sec)
-                    await ws.send(json.dumps({"type": "cancel", "reason": "timeout"}))
+                cancel_task: asyncio.Task[None] | None = None
+                if cancel_after_sec is not None:
+                    async def _send_cancel() -> None:
+                        await asyncio.sleep(cancel_after_sec)
+                        await ws.send(json.dumps({"type": "cancel", "reason": "timeout"}))
 
-                cancel_task = asyncio.create_task(_send_cancel())
+                    cancel_task = asyncio.create_task(_send_cancel())
 
-            try:
-                async for frame in ws:
-                    msg = json.loads(frame)
-                    kind = msg.get("type")
-                    if kind == "log":
-                        result.logs.append(str(msg.get("text") or ""))
-                    elif kind == "usage":
-                        result.usage_events.append(msg)
-                    elif kind == "done":
-                        result.done_message = str(msg.get("final_message") or "")
-                        break
-                    elif kind == "error":
-                        result.error_message = str(msg.get("message") or "")
-                        break
-                    elif kind in ("exec", "read_file", "write_file", "http"):
-                        result.requests.append(msg)
-                        rid = msg["id"]
-                        reply = _handle_request(
-                            msg, sandbox_dir, workdir, mcp_handler
-                        )
-                        await ws.send(json.dumps({"type": "result", "id": rid, **reply}))
-            finally:
-                if cancel_task and not cancel_task.done():
-                    cancel_task.cancel()
+                try:
+                    async for frame in ws:
+                        msg = json.loads(frame)
+                        kind = msg.get("type")
+                        if kind == "log":
+                            result.logs.append(str(msg.get("text") or ""))
+                        elif kind == "usage":
+                            result.usage_events.append(msg)
+                        elif kind == "done":
+                            result.done_message = str(msg.get("final_message") or "")
+                            break
+                        elif kind == "error":
+                            result.error_message = str(msg.get("message") or "")
+                            break
+                        elif kind in ("exec", "read_file", "write_file", "http"):
+                            result.requests.append(msg)
+                            rid = msg["id"]
+                            reply = _handle_request(
+                                msg,
+                                sandbox_dir,
+                                workdir,
+                                mcp_handler,
+                                tmp_dir=tmp_dir,
+                                path_aliases=path_aliases,
+                            )
+                            await ws.send(json.dumps({"type": "result", "id": rid, **reply}))
+                finally:
+                    if cancel_task and not cancel_task.done():
+                        cancel_task.cancel()
 
     return result
 
@@ -165,11 +237,16 @@ def _handle_request(
     sandbox_dir: pathlib.Path,
     workdir: str,
     mcp_handler: Callable[[str, dict[str, Any]], dict[str, Any]] | None,
+    *,
+    tmp_dir: pathlib.Path | None = None,
+    path_aliases: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     kind = msg["type"]
     try:
         if kind == "write_file":
-            target = _resolve_sandbox_path(msg["path"], sandbox_dir, workdir)
+            target = _resolve_sandbox_path(
+                msg["path"], sandbox_dir, workdir, tmp_dir=tmp_dir, path_aliases=path_aliases
+            )
             target.parent.mkdir(parents=True, exist_ok=True)
             data = base64.b64decode(msg["content_b64"])
             mode = "ab" if msg.get("append") else "wb"
@@ -178,7 +255,9 @@ def _handle_request(
             return {"ok": True, "size": len(data)}
 
         if kind == "read_file":
-            target = _resolve_sandbox_path(msg["path"], sandbox_dir, workdir)
+            target = _resolve_sandbox_path(
+                msg["path"], sandbox_dir, workdir, tmp_dir=tmp_dir, path_aliases=path_aliases
+            )
             if not target.is_file():
                 return {"ok": False, "error": f"not found: {msg['path']}"}
             raw = target.read_bytes()
@@ -197,7 +276,11 @@ def _handle_request(
                 m = cmd.split("PLE_AUDIT_PATHS=", 1)[1].split(" python3 -c", 1)[0]
                 raw_paths = json.loads(json.loads(m))
                 mapped = [
-                    str(_resolve_sandbox_path(p, sandbox_dir, workdir))
+                    str(
+                        _resolve_sandbox_path(
+                            p, sandbox_dir, workdir, tmp_dir=tmp_dir, path_aliases=path_aliases
+                        )
+                    )
                     for p in raw_paths
                 ]
                 rep = verifier.audit_local_deliverables(mapped)
@@ -252,37 +335,77 @@ def _handle_request(
                     rel = p.relative_to(sandbox_dir).as_posix()
                     st = p.stat()
                     files.append({"path": f"{workdir.rstrip('/')}/{rel}", "size": st.st_size, "mtime": int(st.st_mtime)})
+                avail_pkgs = [pkg for pkg in _PROBE_PKGS if importlib.util.find_spec(pkg) is not None]
                 return {
                     "ok": True,
                     "exit_code": 0,
-                    "output": json.dumps({"workdir": workdir, "file_count": len(files), "files": files, "python_packages": ["numpy", "PIL"]}),
+                    "output": json.dumps({
+                        "workdir": workdir,
+                        "file_count": len(files),
+                        "files": files[:180],
+                        "python_packages": avail_pkgs,
+                    }),
                     "truncated": False,
                     "timed_out": False,
                 }
             if "PLE_IMG_PATH=" in cmd and "python3 -c" in cmd:
                 raw_img_p = json.loads(cmd.split("PLE_IMG_PATH=", 1)[1].split(" PLE_IMG_PAGE=", 1)[0])
+                page_s = json.loads(cmd.split("PLE_IMG_PAGE=", 1)[1].split(" PLE_IMG_CROP=", 1)[0])
                 crop_s = json.loads(cmd.split("PLE_IMG_CROP=", 1)[1].split(" PLE_IMG_MAXDIM=", 1)[0])
-                target = _resolve_sandbox_path(raw_img_p, sandbox_dir, workdir)
+                max_dim_s = json.loads(cmd.split("PLE_IMG_MAXDIM=", 1)[1].split(" python3 -c", 1)[0])
+                page_num = int(page_s or "1")
+                max_dim = max(256, min(int(max_dim_s or "2000"), 2400))
+                target = _resolve_sandbox_path(
+                    raw_img_p, sandbox_dir, workdir, tmp_dir=tmp_dir, path_aliases=path_aliases
+                )
                 if not target.is_file():
                     payload = {"ok": False, "error": f"not found: {raw_img_p}"}
                 else:
                     import io
                     from PIL import Image
-                    im = Image.open(target)
+
+                    total_pages = 1
+                    mime = "image/png"
+                    if target.suffix.lower() == ".pdf":
+                        import fitz  # type: ignore
+
+                        doc = fitz.open(str(target))
+                        total_pages = len(doc)
+                        idx = max(0, min(page_num - 1, total_pages - 1))
+                        zoom = 2.0 if not crop_s else 3.0
+                        pix = doc[idx].get_pixmap(matrix=fitz.Matrix(zoom, zoom), alpha=False)
+                        im = Image.open(io.BytesIO(pix.tobytes("png")))
+                        doc.close()
+                    else:
+                        im = Image.open(target)
+                    if im.mode not in ("RGB", "L"):
+                        im = im.convert("RGB")
                     if crop_s:
                         box = json.loads(crop_s)
-                        w0, h0 = im.size
-                        im = im.crop((int(box[0] * w0), int(box[1] * h0), int(box[2] * w0), int(box[3] * h0)))
+                        if isinstance(box, list) and len(box) == 4:
+                            w0, h0 = im.size
+                            x0 = max(0, min(w0 - 1, int(float(box[0]) * w0)))
+                            y0 = max(0, min(h0 - 1, int(float(box[1]) * h0)))
+                            x1 = max(x0 + 1, min(w0, int(float(box[2]) * w0)))
+                            y1 = max(y0 + 1, min(h0, int(float(box[3]) * h0)))
+                            im = im.crop((x0, y0, x1, y1))
+                    if max(im.size) > max_dim:
+                        im.thumbnail((max_dim, max_dim))
                     buf = io.BytesIO()
-                    im.save(buf, format="PNG")
+                    im.save(buf, format="PNG", optimize=True)
                     out_b = buf.getvalue()
+                    if len(out_b) > 1_200_000:
+                        buf = io.BytesIO()
+                        im.convert("RGB").save(buf, format="JPEG", quality=85)
+                        out_b = buf.getvalue()
+                        mime = "image/jpeg"
                     payload = {
                         "ok": True,
-                        "mime": "image/png",
+                        "mime": mime,
                         "width": im.size[0],
                         "height": im.size[1],
-                        "page": 1,
-                        "total_pages": 1,
+                        "page": page_num,
+                        "total_pages": total_pages,
                         "bytes": len(out_b),
                         "b64": base64.b64encode(out_b).decode("ascii"),
                     }
@@ -293,28 +416,122 @@ def _handle_request(
                     "truncated": False,
                     "timed_out": False,
                 }
-            # Fallback simple Python / shell exec inside sandbox_dir (map POSIX workdir on Windows)
+            # Fallback Python / shell exec inside sandbox_dir (map POSIX paths + Git Bash on Windows)
             exec_cmd = cmd
+            run_env = dict(os.environ)
+            run_env.pop("PYTHONHOME", None)
+            run_env.pop("PYTHONPATH", None)
+            run_env["PYTHONDONTWRITEBYTECODE"] = "1"
+            run_env["PYTHONUTF8"] = "1"
+            timeout_lim = min(int(msg.get("timeout_sec") or 120), 180)
             if os.name == "nt":
                 sb_posix = sandbox_dir.resolve().as_posix()
                 wd_clean = (workdir or "").rstrip("/")
-                if wd_clean and wd_clean != "/":
-                    exec_cmd = exec_cmd.replace(wd_clean + "/", sb_posix + "/").replace(wd_clean, sb_posix)
+
+                def _rewrite_posix_paths(text: str) -> str:
+                    out_t = text
+                    if path_aliases:
+                        for alias, target in sorted(path_aliases.items(), key=lambda kv: -len(kv[0])):
+                            a = alias.rstrip("/")
+                            t = target.rstrip("/")
+                            out_t = re.sub(
+                                rf"(?<![A-Za-z0-9._-]){re.escape(a)}(?=/|['\"\s,;:\)\]]|$)",
+                                t,
+                                out_t,
+                            )
+                    if tmp_dir is not None:
+                        tmp_posix = tmp_dir.resolve().as_posix()
+                        out_t = re.sub(
+                            r"(?<![A-Za-z0-9._-])/tmp(?=/|['\"\s,;:\)\]]|$)",
+                            tmp_posix,
+                            out_t,
+                        )
+                    if wd_clean and wd_clean != "/":
+                        out_t = re.sub(
+                            rf"(?<![A-Za-z0-9._-]){re.escape(wd_clean)}(?=/|['\"\s,;:\)\]]|$)",
+                            sb_posix,
+                            out_t,
+                        )
+                    else:
+                        for top in ("filesystem", "app", "workspace"):
+                            if (sandbox_dir / top).exists():
+                                out_t = re.sub(
+                                    rf"(?<![A-Za-z0-9._-])/{top}(?=/|['\"\s,;:\)\]]|$)",
+                                    f"{sb_posix}/{top}",
+                                    out_t,
+                                )
+                    return out_t
+
+                exec_cmd = _rewrite_posix_paths(exec_cmd)
+                # Shadow-translate POSIX container paths inside invoked Python scripts (read-only on originals)
+                if tmp_dir is not None:
+                    shadow_dir = tmp_dir / ".ple_win_shadow"
+                    shadow_dir.mkdir(exist_ok=True)
+                    tmp_posix = tmp_dir.resolve().as_posix()
+
+                    def _shadow_py(m: re.Match[str]) -> str:
+                        py_path_str = m.group(1)
+                        p = pathlib.Path(py_path_str)
+                        if p.is_file():
+                            try:
+                                src = p.read_text(encoding="utf-8", errors="replace")
+                                rewritten = _rewrite_posix_paths(src)
+                                if rewritten != src:
+                                    sp = shadow_dir / p.name
+                                    sp.write_text(rewritten, encoding="utf-8")
+                                    return sp.resolve().as_posix()
+                            except OSError:
+                                pass
+                        return py_path_str
+
+                    exec_cmd = re.sub(
+                        rf"({re.escape(tmp_posix)}/[^\s'\";&|]+\.py|{re.escape(sb_posix)}/[^\s'\";&|]+\.py)",
+                        _shadow_py,
+                        exec_cmd,
+                    )
+                py_posix = pathlib.Path(sys.executable).resolve().as_posix()
+                py_dir = str(pathlib.Path(sys.executable).resolve().parent)
+                run_env["PATH"] = py_dir + os.pathsep + run_env.get("PATH", "")
+                run_env["MSYS_NO_PATHCONV"] = "1"
+                run_env["MSYS2_ARG_CONV_EXCL"] = "*"
+                git_bash = _find_windows_bash()
+                if git_bash:
+                    exec_cmd = re.sub(r"\bpython3\b", f'"{py_posix}"', exec_cmd)
+                    proc = subprocess.run(
+                        [git_bash, "-c", exec_cmd],
+                        cwd=str(sandbox_dir),
+                        env=run_env,
+                        capture_output=True,
+                        text=True,
+                        encoding="utf-8",
+                        errors="replace",
+                        timeout=timeout_lim,
+                    )
                 else:
-                    for top in ("filesystem", "app", "workspace"):
-                        if (sandbox_dir / top).exists():
-                            exec_cmd = exec_cmd.replace(f"/{top}/", f"{sb_posix}/{top}/").replace(
-                                f"'/{top}'", f"'{sb_posix}/{top}'"
-                            ).replace(f'"/{top}"', f'"{sb_posix}/{top}"')
-                exec_cmd = exec_cmd.replace("python3 ", f'"{sys.executable}" ')
-            proc = subprocess.run(
-                exec_cmd,
-                shell=True,
-                cwd=str(sandbox_dir),
-                capture_output=True,
-                text=True,
-                timeout=min(int(msg.get("timeout_sec") or 30), 60),
-            )
+                    exec_cmd = re.sub(r"\bpython3\b", f'"{sys.executable}"', exec_cmd)
+                    proc = subprocess.run(
+                        exec_cmd,
+                        shell=True,
+                        cwd=str(sandbox_dir),
+                        env=run_env,
+                        capture_output=True,
+                        text=True,
+                        encoding="utf-8",
+                        errors="replace",
+                        timeout=timeout_lim,
+                    )
+            else:
+                proc = subprocess.run(
+                    exec_cmd,
+                    shell=True,
+                    cwd=str(sandbox_dir),
+                    env=run_env,
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=timeout_lim,
+                )
             return {
                 "ok": True,
                 "exit_code": proc.returncode,
