@@ -1,0 +1,886 @@
+# Copyright 2026 PLE-Forge Contributors
+# Licensed under the Apache License, Version 2.0 (see LICENSE).
+
+"""Unit and end-to-end WebSocket Protocol v1 tests for PLE-Forge (`harness_v1.py`)."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import pathlib
+import sys
+import zipfile
+from typing import Any
+
+import pytest
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(ROOT / "upstream-ple"))
+
+import harness_v1
+import local_runner
+import verifier
+from kit import models as ple_models
+from kit import spec as ple_spec
+
+
+# ---------------------------------------------------------------------------
+# 1. Official PLE submission.yaml & kit validation
+# ---------------------------------------------------------------------------
+
+
+def test_submission_yaml_passes_official_kit_spec() -> None:
+    sub = ple_spec.load(ROOT)
+    assert sub.name == "ple-forge-neon"
+    assert sub.model.provider == "google-cloud"
+    assert sub.model.name == "gemini-4-neon"
+    assert sub.model.api == "google-cloud/gemini-4-neon"
+    assert ple_spec.local_only(sub.model) == ""
+    assert "{src}/serve.py" in sub.serve
+    assert "/opt/harness/venv" in sub.install
+
+
+def test_all_eleven_sponsored_models_have_frozen_pricing() -> None:
+    assert set(ple_models.GOOGLE_CLOUD.keys()) == set(verifier.FROZEN_PRICING.keys())
+    # Gemini 4 Neon: $3 in, $15 out, $0.15 cached per 1M
+    c_uncached = verifier.estimate_cost_usd("google-cloud/gemini-4-neon", 1_000_000, 100_000, 0)
+    assert c_uncached == pytest.approx(3.00 + 1.50, rel=1e-6)
+    c_cached = verifier.estimate_cost_usd("gemini-4-neon", 1_000_000, 100_000, 900_000)
+    assert c_cached == pytest.approx(0.30 + 0.135 + 1.50, rel=1e-6)
+    assert c_cached < c_uncached * 0.5
+
+    # Gemini 3.1 Pro >200k tier switches to $4 / $18 / $0.40
+    c_under = verifier.estimate_cost_usd("gemini-3.1-pro-preview", 100_000, 10_000, 0)
+    c_over = verifier.estimate_cost_usd("gemini-3.1-pro-preview", 300_000, 10_000, 0)
+    assert c_under == pytest.approx(0.20 + 0.12, rel=1e-6)
+    assert c_over == pytest.approx(1.20 + 0.18, rel=1e-6)
+
+    # gpt-oss-120b has no cache tier (cache_read ignored, billed at $0.09)
+    c_oss = verifier.estimate_cost_usd("google-cloud/gpt-oss-120b", 1_000_000, 1_000_000, 500_000)
+    assert c_oss == pytest.approx(0.09 + 0.36, rel=1e-6)
+
+
+# ---------------------------------------------------------------------------
+# 2. Deliverable contract extraction across real 29 dev task prompts
+# ---------------------------------------------------------------------------
+
+
+def test_deliverable_contract_extraction_smoke_and_dev_prompts() -> None:
+    smoke = verifier.extract_deliverable_contract(
+        "Write the exact text 'hello ple' to /app/hello.txt and finish.", "/app"
+    )
+    assert "/app/hello.txt" in smoke.required_files
+
+    catalog_path = ROOT / "data" / "dev_tasks_catalog.json"
+    assert catalog_path.exists()
+    catalog = json.loads(catalog_path.read_text(encoding="utf-8"))
+    assert catalog["total_dev_tasks"] == 29
+
+    by_id = {t["id"]: t for t in catalog["tasks"]}
+    # Check deterministic extraction on structured co-authored task prompts
+    c_wind = verifier.extract_deliverable_contract(by_id["wind-diaphragm-shear"]["prompt_preview"], "/app")
+    assert any(p.endswith("submission.zip") for p in c_wind.required_files)
+
+    c_lv = verifier.extract_deliverable_contract(by_id["lv-cable-sizing"]["prompt_preview"], "/app")
+    assert any(p.endswith("submission.zip") for p in c_lv.required_files)
+
+    c_mep = verifier.extract_deliverable_contract(
+        "Write your script to `/app/files/dc_model__hall_seed000_d000__mep_routing/output/solution.py`.",
+        "/app",
+    )
+    assert "/app/files/dc_model__hall_seed000_d000__mep_routing/output/solution.py" in c_mep.required_files
+
+    # Ensure extractor never crashes on any of the 29 dev prompts
+    for t in catalog["tasks"]:
+        contract = verifier.extract_deliverable_contract(t["prompt_preview"], "/app")
+        assert isinstance(contract.to_prompt_block(), str)
+
+
+# ---------------------------------------------------------------------------
+# 3. Deterministic artifact format verifier
+# ---------------------------------------------------------------------------
+
+
+def test_deterministic_artifact_verifier(tmp_path: pathlib.Path) -> None:
+    # Valid zip
+    good_zip = tmp_path / "submission.zip"
+    with zipfile.ZipFile(good_zip, "w") as zf:
+        zf.writestr("report.md", "# Engineering Design Basis\nPass.")
+
+    # Empty zip (must fail)
+    empty_zip = tmp_path / "empty.zip"
+    with zipfile.ZipFile(empty_zip, "w"):
+        pass
+
+    # Valid Python & broken Python
+    good_py = tmp_path / "solution.py"
+    good_py.write_text("x = 1 + 2\n", encoding="utf-8")
+    bad_py = tmp_path / "broken.py"
+    bad_py.write_text("def oops(:\n", encoding="utf-8")
+
+    # Valid IFC header & corrupt IFC
+    good_ifc = tmp_path / "model.ifc"
+    good_ifc.write_text("ISO-10303-21;\nHEADER;\nENDSEC;\nDATA;\nENDSEC;\nEND-ISO-10303-21;\n", encoding="utf-8")
+    bad_ifc = tmp_path / "bad.ifc"
+    bad_ifc.write_text("NOT AN IFC FILE", encoding="utf-8")
+
+    # Valid PDF header & corrupt PDF
+    good_pdf = tmp_path / "memo.pdf"
+    bad_pdf = tmp_path / "bad.pdf"
+    bad_pdf.write_bytes(b"hello world")
+
+    # Valid JSON & empty file
+    good_json = tmp_path / "out.json"
+    good_json.write_text('{"status": "ok"}', encoding="utf-8")
+    zero_file = tmp_path / "empty.txt"
+    zero_file.write_text("", encoding="utf-8")
+
+    assert verifier.audit_local_file(good_zip).ok is True
+    assert verifier.audit_local_file(empty_zip).ok is False
+    assert verifier.audit_local_file(good_py).ok is True
+    assert verifier.audit_local_file(bad_py).ok is False
+    assert verifier.audit_local_file(good_ifc).ok is True
+    assert verifier.audit_local_file(bad_ifc).ok is False
+    assert verifier.audit_local_file(bad_pdf).ok is False
+    assert verifier.audit_local_file(good_json).ok is True
+    assert verifier.audit_local_file(zero_file).ok is False
+    assert verifier.audit_local_file(tmp_path / "does_not_exist.zip").ok is False
+
+    # Valid DXF with ezdxf (if installed)
+    ezdxf = pytest.importorskip("ezdxf")
+    good_dxf = tmp_path / "plan.dxf"
+    doc = ezdxf.new("R2010")
+    doc.modelspace().add_line((0, 0), (10, 0))
+    doc.saveas(good_dxf)
+    res_dxf = verifier.audit_local_file(good_dxf)
+    assert res_dxf.ok is True
+    assert res_dxf.details["modelspace_entities"] == 1
+
+    # Valid DOCX with python-docx (if installed)
+    docx_mod = pytest.importorskip("docx")
+    good_docx = tmp_path / "memo.docx"
+    d = docx_mod.Document()
+    d.add_paragraph("Verification memo: settlement passes limit.")
+    d.save(str(good_docx))
+    res_docx = verifier.audit_local_file(good_docx)
+    assert res_docx.ok is True
+    assert res_docx.details["paragraphs"] == 1
+
+
+# ---------------------------------------------------------------------------
+# 4. Model API payload safety, Claude caching & Gemini thought signatures
+# ---------------------------------------------------------------------------
+
+
+def test_payload_safety_and_streaming_thought_signatures() -> None:
+    # Claude Opus 5.5 payload rules
+    claude_cfg = harness_v1.HarnessConfig(
+        model_name="claude-opus-5-5", reasoning_effort="max"
+    )
+    msgs = [
+        {"role": "system", "content": "sys"},
+        {"role": "user", "content": "task"},
+    ]
+    payload = harness_v1.build_chat_payload(claude_cfg, msgs, harness_v1.BASE_TOOLS, tool_choice="auto")
+    assert "temperature" not in payload
+    assert "top_p" not in payload
+    assert payload["tool_choice"] == "auto"
+    assert payload["messages"][0]["content"][0]["cache_control"] == {"type": "ephemeral"}
+    assert payload["messages"][1]["content"][0]["cache_control"] == {"type": "ephemeral"}
+
+    # Gemini 4 Neon: no cache_control mutation, no thinkingBudget, preserves extra_content
+    neon_cfg = harness_v1.HarnessConfig(
+        model_name="gemini-4-neon", reasoning_effort="high"
+    )
+    neon_payload = harness_v1.build_chat_payload(neon_cfg, msgs, harness_v1.BASE_TOOLS)
+    assert neon_payload["messages"][0]["content"] == "sys"
+    assert neon_payload["reasoning_effort"] == "high"
+    assert "thinkingBudget" not in neon_payload
+
+    # Streamed tool call with Gemini `extra_content` thought signature
+    chunks = [
+        {
+            "choices": [
+                {
+                    "delta": {
+                        "tool_calls": [
+                            {
+                                "index": 0,
+                                "id": "call_1",
+                                "type": "function",
+                                "extra_content": {"google": {"thought_signature": "sig_abc123"}},
+                                "function": {"name": "write_file", "arguments": '{"path":'},
+                            }
+                        ]
+                    }
+                }
+            ]
+        },
+        {
+            "choices": [
+                {
+                    "finish_reason": "tool_calls",
+                    "delta": {
+                        "tool_calls": [
+                            {
+                                "index": 0,
+                                "function": {"arguments": ' "/app/a.txt", "content": "ok"}'},
+                            }
+                        ]
+                    },
+                }
+            ],
+            "usage": {
+                "prompt_tokens": 5000,
+                "completion_tokens": 200,
+                "prompt_tokens_details": {"cached_tokens": 4000},
+            },
+        },
+    ]
+    reply = harness_v1._merge_stream_chunks(chunks)
+    assert reply.input_tokens == 5000
+    assert reply.cache_read_tokens == 4000
+    tc = reply.message["tool_calls"][0]
+    assert tc["extra_content"]["google"]["thought_signature"] == "sig_abc123"
+    assert json.loads(tc["function"]["arguments"]) == {"path": "/app/a.txt", "content": "ok"}
+
+
+# ---------------------------------------------------------------------------
+# 5. End-to-End WebSocket Protocol v1 Integration Tests (No Docker Needed)
+# ---------------------------------------------------------------------------
+
+
+class ScriptedLLM:
+    """Deterministic scripted LLM client for end-to-end Protocol v1 testing."""
+
+    def __init__(self, turns: list[harness_v1.ModelReply], delay_sec: float = 0.0):
+        self._turns = list(turns)
+        self.delay_sec = delay_sec
+        self.seen_messages: list[list[dict[str, Any]]] = []
+
+    async def chat(
+        self,
+        messages: list[dict[str, Any]],
+        tools: list[dict[str, Any]],
+        tool_choice: str = "auto",
+    ) -> harness_v1.ModelReply:
+        self.seen_messages.append([dict(m) for m in messages])
+        if self.delay_sec > 0:
+            await asyncio.sleep(self.delay_sec)
+        if not self._turns:
+            return harness_v1.ModelReply(
+                message={"role": "assistant", "content": "PASS"},
+                finish_reason="stop",
+                input_tokens=100,
+                output_tokens=10,
+            )
+        return self._turns.pop(0)
+
+
+def test_e2e_smoke_and_prefinish_gate_self_repair(tmp_path: pathlib.Path) -> None:
+    """Verifies that premature exit without deliverable is intercepted and repaired."""
+    llm = ScriptedLLM(
+        [
+            # Turn 1: Agent tries to quit prematurely WITHOUT writing /app/hello.txt!
+            harness_v1.ModelReply(
+                message={"role": "assistant", "content": "All done!"},
+                finish_reason="stop",
+                input_tokens=1000,
+                output_tokens=50,
+            ),
+            # Turn 2: After Pre-Finish Gate blocks it, agent writes /app/hello.txt
+            harness_v1.ModelReply(
+                message={
+                    "role": "assistant",
+                    "content": None,
+                    "tool_calls": [
+                        {
+                            "id": "tc_1",
+                            "type": "function",
+                            "function": {
+                                "name": "write_file",
+                                "arguments": json.dumps(
+                                    {"path": "/app/hello.txt", "content": "hello ple\n"}
+                                ),
+                            },
+                        }
+                    ],
+                },
+                finish_reason="tool_calls",
+                input_tokens=1500,
+                output_tokens=80,
+                cache_read_tokens=900,
+            ),
+            # Turn 3: Agent finishes cleanly; Pre-Finish Gate now passes!
+            harness_v1.ModelReply(
+                message={
+                    "role": "assistant",
+                    "content": "Wrote /app/hello.txt and verified integrity.",
+                },
+                finish_reason="stop",
+                input_tokens=1800,
+                output_tokens=40,
+                cache_read_tokens=1400,
+            ),
+        ]
+    )
+
+    sim = asyncio.run(
+        local_runner.run_local_protocol_session(
+            instruction="Write 'hello ple' to /app/hello.txt.",
+            sandbox_dir=tmp_path,
+            llm_client=llm,
+            config=harness_v1.HarnessConfig(
+                model_name="gemini-4-neon",
+                enable_workspace_probe=False,
+                enable_prefinish_gate=True,
+                max_verify_rounds=0,
+            ),
+        )
+    )
+    assert sim.error_message is None
+    assert sim.done_message == "Wrote /app/hello.txt and verified integrity."
+    assert (tmp_path / "hello.txt").read_text(encoding="utf-8") == "hello ple\n"
+    assert len(sim.usage_events) == 3
+    # Confirm Turn 2 received the PRE-FINISH VERIFIER BLOCKED COMPLETION feedback
+    assert any(
+        "PRE-FINISH VERIFIER BLOCKED COMPLETION" in str(m.get("content", ""))
+        for m in llm.seen_messages[1]
+    )
+
+
+def test_e2e_independent_verifier_round_and_mcp_tool(tmp_path: pathlib.Path) -> None:
+    """Verifies MCP Streamable-HTTP discovery + call AND fresh-context verifier fix loop."""
+
+    def mock_mcp(url: str, req: dict[str, Any]) -> dict[str, Any]:
+        method = req.get("method")
+        rid = req.get("id", 1)
+        if method == "initialize":
+            return {
+                "jsonrpc": "2.0",
+                "id": rid,
+                "result": {
+                    "protocolVersion": "2025-03-26",
+                    "capabilities": {"tools": {}},
+                    "serverInfo": {"name": "mock-apps", "version": "1.0"},
+                },
+            }
+        if method == "notifications/initialized":
+            return {"jsonrpc": "2.0", "result": {}}
+        if method == "tools/list":
+            return {
+                "jsonrpc": "2.0",
+                "id": rid,
+                "result": {
+                    "tools": [
+                        {
+                            "name": "get_feeder_limit",
+                            "description": "Return feeder ampacity limit in amps.",
+                            "inputSchema": {
+                                "type": "object",
+                                "properties": {"feeder": {"type": "string"}},
+                                "required": ["feeder"],
+                            },
+                        }
+                    ]
+                },
+            }
+        if method == "tools/call":
+            return {
+                "jsonrpc": "2.0",
+                "id": rid,
+                "result": {"content": [{"type": "text", "text": '{"limit_amps": 420}'}]},
+            }
+        return {"jsonrpc": "2.0", "id": rid, "error": {"code": -32601, "message": "unknown"}}
+
+    llm = ScriptedLLM(
+        [
+            # Solver Turn 1: Calls MCP tool `apps__get_feeder_limit`
+            harness_v1.ModelReply(
+                message={
+                    "role": "assistant",
+                    "content": None,
+                    "tool_calls": [
+                        {
+                            "id": "tc_mcp",
+                            "type": "function",
+                            "function": {
+                                "name": "apps__get_feeder_limit",
+                                "arguments": '{"feeder": "F-10"}',
+                            },
+                        }
+                    ],
+                },
+                finish_reason="tool_calls",
+                input_tokens=1000,
+                output_tokens=40,
+            ),
+            # Solver Turn 2: Writes initial draft (with wrong value 400 to trigger verifier)
+            harness_v1.ModelReply(
+                message={
+                    "role": "assistant",
+                    "content": None,
+                    "tool_calls": [
+                        {
+                            "id": "tc_w1",
+                            "type": "function",
+                            "function": {
+                                "name": "write_file",
+                                "arguments": json.dumps(
+                                    {"path": "/app/output/result.json", "content": '{"limit_amps": 400}'}
+                                ),
+                            },
+                        }
+                    ],
+                },
+                finish_reason="tool_calls",
+                input_tokens=1200,
+                output_tokens=50,
+            ),
+            # Solver Turn 3: Initial summary
+            harness_v1.ModelReply(
+                message={"role": "assistant", "content": "Drafted /app/output/result.json with 400 A."},
+                finish_reason="stop",
+                input_tokens=1300,
+                output_tokens=30,
+            ),
+            # Verifier Round 1: Spots mismatch (400 vs 420)
+            harness_v1.ModelReply(
+                message={"role": "assistant", "content": "1. /app/output/result.json has 400 A instead of 420 A."},
+                finish_reason="stop",
+                input_tokens=900,
+                output_tokens=40,
+            ),
+            # Solver Fix Turn: Updates /app/output/result.json to 420 A
+            harness_v1.ModelReply(
+                message={
+                    "role": "assistant",
+                    "content": None,
+                    "tool_calls": [
+                        {
+                            "id": "tc_w2",
+                            "type": "function",
+                            "function": {
+                                "name": "write_file",
+                                "arguments": json.dumps(
+                                    {"path": "/app/output/result.json", "content": '{"limit_amps": 420}'}
+                                ),
+                            },
+                        }
+                    ],
+                },
+                finish_reason="tool_calls",
+                input_tokens=1500,
+                output_tokens=50,
+            ),
+            # Solver Final Summary
+            harness_v1.ModelReply(
+                message={"role": "assistant", "content": "Updated /app/output/result.json to 420 A."},
+                finish_reason="stop",
+                input_tokens=1600,
+                output_tokens=30,
+            ),
+            # Verifier Round 2: PASS
+            harness_v1.ModelReply(
+                message={"role": "assistant", "content": "PASS"},
+                finish_reason="stop",
+                input_tokens=900,
+                output_tokens=5,
+            ),
+        ]
+    )
+
+    sim = asyncio.run(
+        local_runner.run_local_protocol_session(
+            instruction="Query feeder F-10 limit from apps MCP and save JSON to /app/output/result.json.",
+            sandbox_dir=tmp_path,
+            llm_client=llm,
+            config=harness_v1.HarnessConfig(
+                model_name="gemini-4-neon",
+                enable_workspace_probe=False,
+                enable_prefinish_gate=True,
+                max_verify_rounds=2,
+            ),
+            mcp_servers=[
+                {"name": "apps", "url": "http://127.0.0.1:8000/mcp/", "transport": "streamable-http"}
+            ],
+            mcp_handler=mock_mcp,
+        )
+    )
+    assert sim.error_message is None
+    assert "420 A" in (sim.done_message or "")
+    saved = json.loads((tmp_path / "output" / "result.json").read_text(encoding="utf-8"))
+    assert saved == {"limit_amps": 420}
+
+
+def test_e2e_graceful_cancel_sends_done(tmp_path: pathlib.Path) -> None:
+    """Verifies that receiving evaluator `cancel` terminates cleanly with `done`."""
+    llm = ScriptedLLM(
+        [
+            harness_v1.ModelReply(
+                message={"role": "assistant", "content": "Working on long calculation..."},
+                finish_reason="stop",
+                input_tokens=100,
+                output_tokens=10,
+            )
+        ],
+        delay_sec=2.0,
+    )
+    sim = asyncio.run(
+        local_runner.run_local_protocol_session(
+            instruction="Write report to /app/report.md.",
+            sandbox_dir=tmp_path,
+            llm_client=llm,
+            config=harness_v1.HarnessConfig(
+                model_name="gemini-4-neon",
+                enable_workspace_probe=False,
+                enable_prefinish_gate=False,
+                max_verify_rounds=0,
+            ),
+            cancel_after_sec=0.15,
+        )
+    )
+    assert sim.error_message is None
+    assert sim.done_message is not None
+
+
+def test_deep_inside_zip_member_integrity_detection(tmp_path: pathlib.Path) -> None:
+    """Verifies deep inside-ZIP audit catches 0-byte, corrupt PDF, bad JSON, and bad Python members."""
+    bad_zip = tmp_path / "submission_bad.zip"
+    with zipfile.ZipFile(bad_zip, "w") as zf:
+        zf.writestr("calc_report.pdf", b"NOT_A_PDF_HEADER")
+        zf.writestr("empty_schedule.csv", b"")
+        zf.writestr("broken.py", "def broken(:\n    pass\n")
+        zf.writestr("bad.json", "{not_json")
+    f_bad = verifier.audit_local_file(bad_zip)
+    assert not f_bad.ok
+    joined = " | ".join(f_bad.errors)
+    assert "empty 0-byte" in joined
+    assert "%PDF-" in joined
+    assert "syntax error" in joined
+    assert "invalid JSON" in joined
+
+    good_zip = tmp_path / "submission_good.zip"
+    with zipfile.ZipFile(good_zip, "w") as zf:
+        zf.writestr("calc_report.pdf", b"%PDF-1.4\n1 0 obj<<>>endobj\n%%EOF")
+        zf.writestr("ok.py", "x = 1 + 2\n")
+        zf.writestr("ok.json", '{"status": "ok"}')
+    f_good = verifier.audit_local_file(good_zip)
+    assert f_good.ok, f"Unexpected errors: {f_good.errors}"
+
+
+def test_multimodal_view_image_and_pruning(tmp_path: pathlib.Path) -> None:
+    """Verifies view_image loads real PNGs into image_url frames and compaction prunes old images."""
+    from PIL import Image
+
+    img_path = tmp_path / "A-101_plan.png"
+    Image.new("RGB", (64, 48), color=(30, 120, 200)).save(img_path, format="PNG")
+
+    llm = ScriptedLLM(
+        [
+            harness_v1.ModelReply(
+                message={
+                    "role": "assistant",
+                    "content": None,
+                    "tool_calls": [
+                        {
+                            "id": "call_img_1",
+                            "type": "function",
+                            "function": {
+                                "name": "view_image",
+                                "arguments": json.dumps(
+                                    {"path": "/app/A-101_plan.png", "crop": [0.0, 0.0, 0.5, 0.5]}
+                                ),
+                            },
+                        }
+                    ],
+                },
+                finish_reason="tool_calls",
+                input_tokens=400,
+                output_tokens=20,
+            ),
+            harness_v1.ModelReply(
+                message={"role": "assistant", "content": "Inspected drawing A-101 cleanly."},
+                finish_reason="stop",
+                input_tokens=800,
+                output_tokens=20,
+            ),
+        ]
+    )
+
+    sim = asyncio.run(
+        local_runner.run_local_protocol_session(
+            instruction="Inspect the drawing sheet.",
+            sandbox_dir=tmp_path,
+            llm_client=llm,
+            config=harness_v1.HarnessConfig(
+                model_name="gemini-4-neon",
+                enable_workspace_probe=False,
+                enable_prefinish_gate=False,
+                max_verify_rounds=0,
+            ),
+        )
+    )
+    assert sim.error_message is None
+    # Verify the second model call actually received a multimodal image_url block
+    second_call_msgs = llm.seen_messages[1]
+    img_msgs = [
+        m
+        for m in second_call_msgs
+        if m.get("role") == "user"
+        and isinstance(m.get("content"), list)
+        and any(b.get("type") == "image_url" and "data:image/png;base64," in b["image_url"]["url"] for b in m["content"])
+    ]
+    assert len(img_msgs) == 1
+
+    # Verify pruning keeps only MAX_LIVE_IMAGES most recent images
+    fake_msgs = []
+    for i in range(5):
+        fake_msgs.append(
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": f"[Visual inspection: img_{i}]"},
+                    {"type": "image_url", "image_url": {"url": f"data:image/png;base64,AAA{i}"}},
+                ],
+            }
+        )
+    pruned = harness_v1.compact_old_tool_results(fake_msgs)
+    assert pruned == 5 - harness_v1.MAX_LIVE_IMAGES
+    assert isinstance(fake_msgs[0]["content"], str)
+    assert isinstance(fake_msgs[-1]["content"], list)
+
+
+def test_parallel_tool_calls_preserve_order(tmp_path: pathlib.Path) -> None:
+    """Verifies multi-tool batches execute via asyncio.gather while preserving tool_call_id order."""
+    (tmp_path / "a.txt").write_text("alpha", encoding="utf-8")
+    (tmp_path / "b.txt").write_text("beta", encoding="utf-8")
+    (tmp_path / "c.txt").write_text("gamma", encoding="utf-8")
+
+    llm = ScriptedLLM(
+        [
+            harness_v1.ModelReply(
+                message={
+                    "role": "assistant",
+                    "content": None,
+                    "tool_calls": [
+                        {"id": "tc_1", "type": "function", "function": {"name": "read_file", "arguments": '{"path":"/app/a.txt"}'}},
+                        {"id": "tc_2", "type": "function", "function": {"name": "read_file", "arguments": '{"path":"/app/b.txt"}'}},
+                        {"id": "tc_3", "type": "function", "function": {"name": "read_file", "arguments": '{"path":"/app/c.txt"}'}},
+                    ],
+                },
+                finish_reason="tool_calls",
+                input_tokens=300,
+                output_tokens=30,
+            ),
+            harness_v1.ModelReply(
+                message={"role": "assistant", "content": "Read alpha, beta, gamma."},
+                finish_reason="stop",
+                input_tokens=500,
+                output_tokens=15,
+            ),
+        ]
+    )
+
+    sim = asyncio.run(
+        local_runner.run_local_protocol_session(
+            instruction="Read a.txt, b.txt, and c.txt.",
+            sandbox_dir=tmp_path,
+            llm_client=llm,
+            config=harness_v1.HarnessConfig(
+                model_name="gemini-4-neon",
+                enable_workspace_probe=False,
+                enable_prefinish_gate=False,
+                max_verify_rounds=0,
+            ),
+        )
+    )
+    assert sim.error_message is None
+    tool_msgs = [m for m in llm.seen_messages[1] if m.get("role") == "tool"]
+    assert [m["tool_call_id"] for m in tool_msgs] == ["tc_1", "tc_2", "tc_3"]
+    assert "alpha" in tool_msgs[0]["content"]
+    assert "beta" in tool_msgs[1]["content"]
+    assert "gamma" in tool_msgs[2]["content"]
+
+
+def test_verifier_read_only_mcp_guard(tmp_path: pathlib.Path) -> None:
+    """Verifies read-only mode blocks mutating MCP tools while permitting read-only queries."""
+    assert harness_v1.MUTATING_MCP_RE.search("create_work_package")
+    assert harness_v1.MUTATING_MCP_RE.search("send_email")
+    assert harness_v1.MUTATING_MCP_RE.search("update_issue")
+    assert not harness_v1.MUTATING_MCP_RE.search("list_work_packages")
+    assert not harness_v1.MUTATING_MCP_RE.search("get_feeder_limit")
+    assert not harness_v1.MUTATING_MCP_RE.search("search_documents")
+
+
+def test_rubric_zero_output_workspace_diff_gate(tmp_path: pathlib.Path) -> None:
+    """Verifies free-form rubric tasks block premature zero-output completion until a file is created."""
+    (tmp_path / "brief.txt").write_text("existing input", encoding="utf-8")
+
+    llm = ScriptedLLM(
+        [
+            # Turn 1: premature stop with zero files created -> MUST BE BLOCKED by workspace diff gate
+            harness_v1.ModelReply(
+                message={"role": "assistant", "content": "Done without writing any file."},
+                finish_reason="stop",
+                input_tokens=300,
+                output_tokens=15,
+            ),
+            # Turn 2: after intercept, agent writes a valid report
+            harness_v1.ModelReply(
+                message={
+                    "role": "assistant",
+                    "content": None,
+                    "tool_calls": [
+                        {
+                            "id": "tc_write",
+                            "type": "function",
+                            "function": {
+                                "name": "write_file",
+                                "arguments": json.dumps(
+                                    {"path": "/app/validation_memo.md", "content": "# Memo\nAll checks verified."}
+                                ),
+                            },
+                        }
+                    ],
+                },
+                finish_reason="tool_calls",
+                input_tokens=500,
+                output_tokens=30,
+            ),
+            # Turn 3: now completes cleanly
+            harness_v1.ModelReply(
+                message={"role": "assistant", "content": "Created /app/validation_memo.md."},
+                finish_reason="stop",
+                input_tokens=600,
+                output_tokens=20,
+            ),
+        ]
+    )
+
+    sim = asyncio.run(
+        local_runner.run_local_protocol_session(
+            instruction="Review the project records and prepare a technical memo in the workspace.",
+            sandbox_dir=tmp_path,
+            llm_client=llm,
+            config=harness_v1.HarnessConfig(
+                model_name="gemini-4-neon",
+                enable_workspace_probe=True,
+                enable_prefinish_gate=True,
+                max_verify_rounds=0,
+            ),
+        )
+    )
+    assert sim.error_message is None
+    assert (tmp_path / "validation_memo.md").is_file()
+    assert len(llm.seen_messages) == 3  # Proves Turn 1 was intercepted and forced repair!
+
+
+def test_gemini_parallel_tool_calls_same_index_streaming() -> None:
+    """Regression test: Gemini OpenAI-compat streaming emits index=0 on parallel calls with distinct ids."""
+    chunks = [
+        {
+            "choices": [
+                {
+                    "delta": {
+                        "tool_calls": [
+                            {"index": 0, "id": "call_1", "type": "function", "function": {"name": "read_file", "arguments": '{"path":"/a.txt"}'}},
+                            {"index": 0, "id": "call_2", "type": "function", "function": {"name": "view_image", "arguments": '{"path":"/b.png"}'}},
+                        ]
+                    },
+                    "finish_reason": "tool_calls",
+                }
+            ],
+            "usage": {"prompt_tokens": 100, "completion_tokens": 20},
+        }
+    ]
+    reply = harness_v1._merge_stream_chunks(chunks)
+    tcs = reply.message["tool_calls"]
+    assert len(tcs) == 2
+    assert tcs[0]["id"] == "call_1" and tcs[0]["function"]["name"] == "read_file"
+    assert tcs[1]["id"] == "call_2" and tcs[1]["function"]["name"] == "view_image"
+    assert json.loads(tcs[0]["function"]["arguments"]) == {"path": "/a.txt"}
+    assert json.loads(tcs[1]["function"]["arguments"]) == {"path": "/b.png"}
+
+
+def test_uncached_excel_formula_and_placeholder_guards() -> None:
+    """Verifies container audit script checks data_only=True vs False formulas & placeholders."""
+    assert verifier.PLACEHOLDER_CELL_RE.match("TBD")
+    assert verifier.PLACEHOLDER_CELL_RE.match("  todo ")
+    assert verifier.PLACEHOLDER_CELL_RE.match("XXX")
+    assert not verifier.PLACEHOLDER_CELL_RE.match("135.0 kN-m")
+    script = verifier.build_container_audit_script(["/app/output/submission.zip"])
+    assert "data_only=True" in script
+    assert "data_only=False" in script
+    assert "uncached formula" in script
+    assert "unresolved placeholders" in script
+    assert "express_rules=True" in script
+
+
+def test_unmodified_stub_deliverable_blocked(tmp_path: pathlib.Path) -> None:
+    """Verifies pre-finish gate blocks exiting when an existing starter stub deliverable was not edited."""
+    (tmp_path / "output").mkdir()
+    stub = tmp_path / "output" / "solution.py"
+    stub.write_text("# starter stub\npass\n", encoding="utf-8")
+
+    llm = ScriptedLLM(
+        [
+            # Turn 1: tries to finish without editing output/solution.py -> MUST BE BLOCKED!
+            harness_v1.ModelReply(
+                message={"role": "assistant", "content": "Submitted solution.py."},
+                finish_reason="stop",
+                input_tokens=300,
+                output_tokens=20,
+            ),
+            # Turn 2: replaces stub with real implementation
+            harness_v1.ModelReply(
+                message={
+                    "role": "assistant",
+                    "content": None,
+                    "tool_calls": [
+                        {
+                            "id": "tc_fix_stub",
+                            "type": "function",
+                            "function": {
+                                "name": "write_file",
+                                "arguments": json.dumps(
+                                    {
+                                        "path": "/app/output/solution.py",
+                                        "content": "import sys\nprint('built model', sys.argv[1:] if len(sys.argv)>1 else '')\n",
+                                    }
+                                ),
+                            },
+                        }
+                    ],
+                },
+                finish_reason="tool_calls",
+                input_tokens=500,
+                output_tokens=40,
+            ),
+            # Turn 3: completes cleanly
+            harness_v1.ModelReply(
+                message={"role": "assistant", "content": "Replaced starter stub in /app/output/solution.py."},
+                finish_reason="stop",
+                input_tokens=600,
+                output_tokens=25,
+            ),
+        ]
+    )
+
+    sim = asyncio.run(
+        local_runner.run_local_protocol_session(
+            instruction="Replace the stub at `/app/output/solution.py` with a working generator script.",
+            sandbox_dir=tmp_path,
+            llm_client=llm,
+            config=harness_v1.HarnessConfig(
+                model_name="gemini-4-neon",
+                enable_workspace_probe=True,
+                enable_prefinish_gate=True,
+                max_verify_rounds=0,
+            ),
+        )
+    )
+    assert sim.error_message is None
+    assert len(llm.seen_messages) == 3
+    assert "built model" in stub.read_text(encoding="utf-8")

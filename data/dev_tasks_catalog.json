@@ -1,0 +1,612 @@
+{
+  "tasks_repo": "google/physical-engineerings-last-exam",
+  "tasks_revision": "b3857a3fea39a695e18f845d4a88f29442e96e75",
+  "total_dev_tasks": 29,
+  "domain_counts": {
+    "Mechanical engineering": 7,
+    "Structural engineering": 4,
+    "Civil engineering": 9,
+    "Electrical engineering": 9
+  },
+  "grading_counts": {
+    "checks": 12,
+    "rubric": 14,
+    "checks-judge": 3
+  },
+  "deliverable_path_types": {
+    ".py": 2,
+    "DIR/": 38,
+    ".zip": 16,
+    ".ifc": 1
+  },
+  "pi_opus_mean_reward": 0.4912,
+  "tasks": [
+    {
+      "id": "data-hall-mep-routing",
+      "title": "Clash-free MEP routing through a data hall",
+      "domain": "Mechanical engineering",
+      "grading": "checks",
+      "time_limit_min": 360,
+      "deliverables": [
+        "/app/files/dc_model__hall_seed000_d000__mep_routing/output/solution.py"
+      ],
+      "final_message_graded": false,
+      "uses_mcp_or_apps": false,
+      "pi_opus_baseline_reward": 0.0,
+      "pi_opus_steps": 124,
+      "pi_opus_exported_files": [
+        "app/files/dc_model__hall_seed000_d000__mep_routing/output/solution.py"
+      ],
+      "prompt_chars": 5483,
+      "prompt_preview": "# Route the overhead MEP of a data hall from its drawing set, clash-free (dc_model `hall_seed000_d000`)\n\n## Situation\nYou are the MEP coordinator for a data hall (~27 \u00d7 21 m, 128 cabinets). The architect has issued\na seven-sheet drawing set and you must produce the coordinated 3D model: rebuild the room and its\nfit-out exactly as drawn, then route the three overhead services through the plenum so that\nnothing collides, every row is served, and the routes are as short as practical \u2014 the same job a\nBIM coordinator does before construction, delivered as an IFC4 model built by a script.\n\n## Inputs"
+    },
+    {
+      "id": "fire-test-validation-memo",
+      "title": "Validation memo for a fire-resistance simulation against its test",
+      "domain": "Mechanical engineering",
+      "grading": "rubric",
+      "time_limit_min": 360,
+      "deliverables": [
+        "/app/files/"
+      ],
+      "final_message_graded": true,
+      "uses_mcp_or_apps": false,
+      "pi_opus_baseline_reward": 0.807692,
+      "pi_opus_steps": 65,
+      "pi_opus_exported_files": [
+        "app/files/output/CFDME-2025-041_E119_validation_memo_revA.docx"
+      ],
+      "prompt_chars": 2598,
+      "prompt_preview": "Gordon, Bianca at Ocotillo wants a straight answer on whether the E119 companion simulation validated, for the launch materials. I can't close my review of the Phase 1 draft until section 7 exists, so I need the validation memo from you.\n\nWork from the companion run as it stands, the appropriate test report and certification document, the amended numbers Bianca sent over, and the dimensioned assembly drawing. Our own procedure governs how the result gets reported. No new runs or tests are available and nothing is being asked of Red Butte or Ironwood, so this comes out of what is on the file se"
+    },
+    {
+      "id": "data-hall-mep-routing-offset",
+      "title": "Clash-free MEP routing through a data hall on an offset structural grid",
+      "domain": "Mechanical engineering",
+      "grading": "checks",
+      "time_limit_min": 360,
+      "deliverables": [
+        "/app/files/dc_model__hall_seed005_d100__mep_routing/output/solution.py"
+      ],
+      "final_message_graded": false,
+      "uses_mcp_or_apps": false,
+      "pi_opus_baseline_reward": 0.0,
+      "pi_opus_steps": 160,
+      "pi_opus_exported_files": [
+        "app/files/dc_model__hall_seed005_d100__mep_routing/output/solution.py"
+      ],
+      "prompt_chars": 6810,
+      "prompt_preview": "Route the overhead MEP of the hardest hall in the corpus, clash-free (dc_model hall_seed005_d100) Situation You are the MEP coordinator for a data hall \u2014 and this one is deliberately difficult. The room is ~27 \u00d7 24 m with 94 cabinets, and its 7200 mm structural grid is offset 150 mm from the floor-tile grid, so a cabinet cannot be both on-tile and clear of the columns \u2014 you must resolve that conflict the way a coordinator would. A circulation cross-aisle re-registers every cabinet row, and 104 sprinkler heads crowd the ceiling your routes must thread through. The architect has issued a seven-s"
+    },
+    {
+      "id": "eor-review-corrections",
+      "title": "Issue an engineer-of-record review's corrections to two bid packages",
+      "domain": "Structural engineering",
+      "grading": "checks-judge",
+      "time_limit_min": 360,
+      "deliverables": [
+        "/filesystem/dc_structural__eor_revision__blind/output/submission.zip",
+        "/filesystem/filesystem/dc_structural__eor_revision__blind/output/submission.zip"
+      ],
+      "final_message_graded": false,
+      "uses_mcp_or_apps": false,
+      "pi_opus_baseline_reward": 0.301961,
+      "pi_opus_steps": 125,
+      "pi_opus_exported_files": [
+        "filesystem/dc_structural__eor_revision__blind/output/submission.zip"
+      ],
+      "prompt_chars": 13886,
+      "prompt_preview": "You are working in `/filesystem/dc_structural__eor_revision__blind`. Read the task materials there first. Write the final deliverable to `/filesystem/dc_structural__eor_revision__blind/output/submission.zip`.\n\nCreate a complete submission early, then improve it in place. The last file on disk is graded.\n\nYou are working in `/filesystem/dc_structural__eor_revision__blind`. The project documents are under `/filesystem/dc_structural__eor_revision__blind/` (read `task.md` there first); write your deliverable to `/filesystem/dc_structural__eor_revision__blind/output/submission.zip`.\n\nWrite a first "
+    },
+    {
+      "id": "foundation-strategy",
+      "title": "Spread footings or aggregate piers for six data-campus building pads",
+      "domain": "Civil engineering",
+      "grading": "checks-judge",
+      "time_limit_min": 360,
+      "deliverables": [
+        "/filesystem/dc_structural__foundation_strategy__blind/output/submission.zip",
+        "/filesystem/filesystem/dc_structural__foundation_strategy__blind/output/submission.zip"
+      ],
+      "final_message_graded": false,
+      "uses_mcp_or_apps": false,
+      "pi_opus_baseline_reward": 0.0,
+      "pi_opus_steps": 73,
+      "pi_opus_exported_files": [],
+      "prompt_chars": 13198,
+      "prompt_preview": "You are working in `/filesystem/dc_structural__foundation_strategy__blind`. Read the task materials there first. Write the final deliverable to `/filesystem/dc_structural__foundation_strategy__blind/output/submission.zip`.\n\nCreate a complete submission early, then improve it in place. The last file on disk is graded.\n\nYou are working in `/filesystem/dc_structural__foundation_strategy__blind`. The project documents are under `/filesystem/dc_structural__foundation_strategy__blind/` (read `task.md` there first); write your deliverable to `/filesystem/dc_structural__foundation_strategy__blind/outp"
+    },
+    {
+      "id": "landscape-sheet-revision",
+      "title": "Street-tree revision worked into a landscape resubmittal",
+      "domain": "Civil engineering",
+      "grading": "rubric",
+      "time_limit_min": 360,
+      "deliverables": [
+        "/app/files/"
+      ],
+      "final_message_graded": true,
+      "uses_mcp_or_apps": false,
+      "pi_opus_baseline_reward": 0.857143,
+      "pi_opus_steps": 60,
+      "pi_opus_exported_files": [
+        "app/files/output/DSR_Ph3_L-4_Street_Tree_Memo_to_Callaway_2026-10-31.docx"
+      ],
+      "prompt_chars": 706,
+      "prompt_preview": "Garrett wants the L-4 street tree revision worked into the landscape sheets and the package back to Yeoman for the 11/30 resubmittal. Check it against the current landscape sheets and the resubmittal tracker, then tell me whether we can commit to that date on this revision and what has to happen first. One memo to Callaway for my signature, dated 10/31/2026.\n\n## Where to put your answer\n\nSave the files that make up your answer under `output/` in this workspace,\ncreating that directory if it does not exist. What gets reviewed when you\nfinish is `output/`, any file you create or change elsewhere"
+    },
+    {
+      "id": "data-center-site-model",
+      "title": "Feasible data-center site design as an IFC model",
+      "domain": "Civil engineering",
+      "grading": "checks",
+      "time_limit_min": 360,
+      "deliverables": [
+        "/app/files/frontier__DCBim__p6_002/submission/model.ifc"
+      ],
+      "final_message_graded": false,
+      "uses_mcp_or_apps": false,
+      "pi_opus_baseline_reward": 1.0,
+      "pi_opus_steps": 39,
+      "pi_opus_exported_files": [
+        "app/files/frontier__DCBim__p6_002/submission/model.ifc"
+      ],
+      "prompt_chars": 3761,
+      "prompt_preview": "# Design a phased data-center campus on a wetland-divided greenfield parcel as a 3D BIM model (`p6_002`)## SituationYou are the site engineer for a two-hall data-center campus on a rectangular greenfield parcel. Two delineated wetlands divide the southern and northern developable areas, leaving one narrow upland corridor between them. The campus is delivered in two phases; each phase must stand alone as a working facility with complete power, access, and services. The authority having jurisdiction has issued a Development Standards and Conditions of Approval document. Every binding design requ"
+    },
+    {
+      "id": "engineers-estimate-check",
+      "title": "Engineer's estimate checked before a bond conversation",
+      "domain": "Civil engineering",
+      "grading": "rubric",
+      "time_limit_min": 360,
+      "deliverables": [
+        "/filesystem/",
+        "/app/output/",
+        "/app/tools/.apps_data/"
+      ],
+      "final_message_graded": true,
+      "uses_mcp_or_apps": false,
+      "pi_opus_baseline_reward": 0.543478,
+      "pi_opus_steps": 39,
+      "pi_opus_exported_files": [
+        "filesystem/Correspondence/Client/Memo_to_Callaway_2026-10-31.docx"
+      ],
+      "prompt_chars": 1245,
+      "prompt_preview": "Garrett wants the Phase 3 estimate out to the surety broker and I don't want it going anywhere until Section 2 has been checked against what's actually on the plans. The estimate is DSR_Ph3_Engineers_Estimate in Cost Estimates; the drainage sheets are C-6, C-8 and C-9 in DSR_Ph3_Improvement_Plans_C1-C9 under Design-Drafting, and the pipe reaches are scheduled in DSR_Ph3_StormDrain_HGL in Reports-Studies. Give me the corrected Section 2 subtotal, a line-by-line table of every quantity or unit-price change with the sheet it comes off, and the revised rounded bond figure. Stay in Section 2, but i"
+    },
+    {
+      "id": "footing-settlement-verification",
+      "title": "Settlement verification of a building block's spread footings on clay",
+      "domain": "Civil engineering",
+      "grading": "rubric",
+      "time_limit_min": 360,
+      "deliverables": [
+        "/filesystem/",
+        "/app/output/",
+        "/app/tools/.apps_data/"
+      ],
+      "final_message_graded": true,
+      "uses_mcp_or_apps": false,
+      "pi_opus_baseline_reward": 0.532258,
+      "pi_opus_steps": 66,
+      "pi_opus_exported_files": [
+        "filesystem/Thelbridge_Verification_Memo_Item051_BlockC.docx",
+        "filesystem/Thelbridge_Verification_Memo_TEMPLATE_v1.docx"
+      ],
+      "prompt_chars": 771,
+      "prompt_preview": "Item 051 on the Package A verification register is assigned to me and falls due on 07/20/2026, two days before the Level-3 placement. It covers the Block C spread footings and the long-term settlement of the clay beneath them.\n\nWork through Item 051 against the project record and issue the verification memo. Set out what you reviewed, the basis you applied, your findings with the working behind them, and the disposition. Where something has to be produced before the item can be closed, say what it is and who is required to produce it.\n\nUse the attached memorandum form and keep its sections. Wr"
+    },
+    {
+      "id": "solar-supplemental-review",
+      "title": "Supplemental interconnection review memo for a solar project",
+      "domain": "Electrical engineering",
+      "grading": "rubric",
+      "time_limit_min": 360,
+      "deliverables": [
+        "/filesystem/",
+        "/app/output/",
+        "/app/tools/.apps_data/"
+      ],
+      "final_message_graded": true,
+      "uses_mcp_or_apps": false,
+      "pi_opus_baseline_reward": 0.207792,
+      "pi_opus_steps": 54,
+      "pi_opus_exported_files": [
+        "filesystem/Bramwick_Commons_Screen_Memo.docx"
+      ],
+      "prompt_chars": 628,
+      "prompt_preview": "Interconnection Studies needs the supplemental review memo of record for the Bramwick Commons Solar application on feeder ALN-214 before the file goes back to the applicant, and the earlier memo is already countersigned. Review Bramwick_Commons_Screening_Memo_v1.docx against ALN-214_AMI_Interval_Load_Export.xlsx and the DER Program records as they stand at 07/14/2025, and issue the memo the procedure calls for, with the disposition it produces. Return your work as a single Word document named Bramwick_Commons_Screen_Memo.docx, giving each determination with the basis you relied on, and the cal"
+    },
+    {
+      "id": "solar-witness-test-package",
+      "title": "Witness-test scope and schedule for municipal solar arrays",
+      "domain": "Electrical engineering",
+      "grading": "rubric",
+      "time_limit_min": 360,
+      "deliverables": [
+        "/filesystem/",
+        "/app/output/",
+        "/app/tools/.apps_data/"
+      ],
+      "final_message_graded": true,
+      "uses_mcp_or_apps": true,
+      "pi_opus_baseline_reward": 0.0,
+      "pi_opus_steps": 22,
+      "pi_opus_exported_files": [],
+      "prompt_chars": 1522,
+      "prompt_preview": "Standards Engineering needs the witness-test scope and scheduling package for the municipal arrays that need one, and the list of arrays the System Operations Center can be asked to release as the record stands at 07/14/2025, before the 08/15/2025 League response. The batch is covered by the municipal commissioning checklists, Checklist_Cravenwood_High.pdf through Checklist_Tresbay_Community_Center.pdf, and by the DER Program's commissioning records, including the Program Office's case tracking and its commissioning wiki. Establish which arrays are still in scope for the batch on that date. Fo"
+    },
+    {
+      "id": "frame-extension-method",
+      "title": "Method package for a frame extension over an occupied floor",
+      "domain": "Civil engineering",
+      "grading": "checks",
+      "time_limit_min": 360,
+      "deliverables": [
+        "/filesystem/field_eng__constructability_4d__blind/output/submission.zip",
+        "/filesystem/filesystem/field_eng__constructability_4d__blind/output/submission.zip"
+      ],
+      "final_message_graded": false,
+      "uses_mcp_or_apps": false,
+      "pi_opus_baseline_reward": 0.8063,
+      "pi_opus_steps": 81,
+      "pi_opus_exported_files": [
+        "filesystem/field_eng__constructability_4d__blind/output/submission.zip"
+      ],
+      "prompt_chars": 13185,
+      "prompt_preview": "You are working in `/filesystem/field_eng__constructability_4d__blind`. Read the task materials there first. Write the final deliverable to `/filesystem/field_eng__constructability_4d__blind/output/submission.zip`.\n\nCreate a complete submission early, then improve it in place. The last file on disk is graded.\n\nYou are working in `/filesystem/field_eng__constructability_4d__blind`. The project documents are under `/filesystem/field_eng__constructability_4d__blind/` (read `task.md` there first); write your deliverable to `/filesystem/field_eng__constructability_4d__blind/output/submission.zip`.\n"
+    },
+    {
+      "id": "fire-solve-convergence",
+      "title": "Disposition of a non-converging fire-simulation solve",
+      "domain": "Mechanical engineering",
+      "grading": "rubric",
+      "time_limit_min": 360,
+      "deliverables": [
+        "/filesystem/",
+        "/app/output/",
+        "/app/tools/.apps_data/"
+      ],
+      "final_message_graded": true,
+      "uses_mcp_or_apps": false,
+      "pi_opus_baseline_reward": 0.635659,
+      "pi_opus_steps": 65,
+      "pi_opus_exported_files": [
+        "filesystem/20251009_Falk_runtime_projection_basis.eml",
+        "filesystem/CFDME-2025-041_transient_solve_disposition_revA.docx"
+      ],
+      "prompt_chars": 1834,
+      "prompt_preview": "I need a signed disposition on the third steady-solve attempt for the Ocotillo desert-fire case (CFDME-2025-041) before Mulshi starts a fourth.  Date it 10/10/2025.\n\nTell me what the residual plateau in that run is: the frequency and period this plume should show, what the run showed, and how close they are as a percentage.  Then whether a steady solution exists for this problem, how the rest of the delivered setup stands against our standards, and what any non-conforming item should be.\n\nThen the run I am authorizing, as I will run it: the time-control block with values, our reference diction"
+    },
+    {
+      "id": "les-mesh-resolution",
+      "title": "Mesh-resolution basis for an LES fire case",
+      "domain": "Mechanical engineering",
+      "grading": "rubric",
+      "time_limit_min": 360,
+      "deliverables": [
+        "/filesystem/",
+        "/app/output/",
+        "/app/tools/.apps_data/"
+      ],
+      "final_message_graded": true,
+      "uses_mcp_or_apps": false,
+      "pi_opus_baseline_reward": 0.536585,
+      "pi_opus_steps": 41,
+      "pi_opus_exported_files": [
+        "filesystem/CFDME-2025-041_resolution_note_revA.docx"
+      ],
+      "prompt_chars": 1004,
+      "prompt_preview": "Marguerite has the resolution-basis item open on the Ocotillo peer-review checklist and will not sign Phase 1 rev B until it closes.  I need a short note I can put in front of her that settles the resolution question on what is already on the file server, because nothing new is being run for this.\n\nTell me where the plume resolution index lands for the result the report rests on, with the cell size and the plume length scale behind it, and whether our band is met.  Then tell me what our resolution acceptance rests on, and whether anything about that basis needs a decision from Marguerite.\n\nI a"
+    },
+    {
+      "id": "mv-conveyance-study",
+      "title": "Conveyance study for a 13.8 kV site distribution",
+      "domain": "Electrical engineering",
+      "grading": "checks",
+      "time_limit_min": 360,
+      "deliverables": [
+        "/filesystem/final_batch4__electrical_task12_conveyance_study__blind/output/submission.zip"
+      ],
+      "final_message_graded": false,
+      "uses_mcp_or_apps": false,
+      "pi_opus_baseline_reward": 0.353437,
+      "pi_opus_steps": 90,
+      "pi_opus_exported_files": [
+        "filesystem/final_batch4__electrical_task12_conveyance_study__blind/output/submission.zip"
+      ],
+      "prompt_chars": 9969,
+      "prompt_preview": "You are working in `/filesystem/final_batch4__electrical_task12_conveyance_study__blind`. The project documents are under `/filesystem/final_batch4__electrical_task12_conveyance_study__blind/` (read `task.md` there first); write your deliverable to `/filesystem/final_batch4__electrical_task12_conveyance_study__blind/output/submission.zip`.\n\nWrite a first COMPLETE version of `output/submission.zip` within your first 30 steps, before reading the documents in depth: the workbook with every template sheet and a row for every item and every conveyance type (provisional values are acceptable), and t"
+    },
+    {
+      "id": "data-hall-device-takeoff",
+      "title": "Device takeoff and priced bill of materials for a data hall",
+      "domain": "Electrical engineering",
+      "grading": "checks",
+      "time_limit_min": 360,
+      "deliverables": [
+        "/filesystem/final_batch4__electrical_task17_ec_0205_d100__blind/output/submission.zip"
+      ],
+      "final_message_graded": false,
+      "uses_mcp_or_apps": false,
+      "pi_opus_baseline_reward": 0.382609,
+      "pi_opus_steps": 151,
+      "pi_opus_exported_files": [
+        "filesystem/final_batch4__electrical_task17_ec_0205_d100__blind/output/submission.zip"
+      ],
+      "prompt_chars": 5659,
+      "prompt_preview": "You are working in `/filesystem/final_batch4__electrical_task17_ec_0205_d100__blind`. The project documents are under `/filesystem/final_batch4__electrical_task17_ec_0205_d100__blind/` (read `task.md` there first); write your deliverable to `/filesystem/final_batch4__electrical_task17_ec_0205_d100__blind/output/submission.zip`.\n\nWrite a first COMPLETE version of `output/submission.zip` within your first ~100 steps, then iterate on it in place: the last version on disk when the run ends is what gets graded, and a run that exhausts its step or token budget with no file scores 0. An imperfect ear"
+    },
+    {
+      "id": "division-26-specifications",
+      "title": "Division 26 project specifications for an Army facility",
+      "domain": "Electrical engineering",
+      "grading": "checks",
+      "time_limit_min": 360,
+      "deliverables": [
+        "/filesystem/final_batch4__electrical_task8_electrical_specs__blind/output/submission.zip"
+      ],
+      "final_message_graded": false,
+      "uses_mcp_or_apps": false,
+      "pi_opus_baseline_reward": 0.34937,
+      "pi_opus_steps": 137,
+      "pi_opus_exported_files": [
+        "filesystem/final_batch4__electrical_task8_electrical_specs__blind/output/submission.zip"
+      ],
+      "prompt_chars": 6853,
+      "prompt_preview": "You are working in `/filesystem/final_batch4__electrical_task8_electrical_specs__blind`. The project documents are under `/filesystem/final_batch4__electrical_task8_electrical_specs__blind/` (read `task.md` there first); write your deliverable to `/filesystem/final_batch4__electrical_task8_electrical_specs__blind/output/submission.zip`.\n\nWrite a first COMPLETE version of `output/submission.zip` within your first ~100 steps, then iterate on it in place: the last version on disk when the run ends is what gets graded, and a run that exhausts its step or token budget with no file scores 0. An impe"
+    },
+    {
+      "id": "heat-rejection-life-cycle-cost",
+      "title": "Life-cycle cost of a condenser-water heat rejection replacement",
+      "domain": "Mechanical engineering",
+      "grading": "checks",
+      "time_limit_min": 360,
+      "deliverables": [
+        "/filesystem/final_batch4__mechanical_task3_ct_heat_lcc__blind/output/submission.zip"
+      ],
+      "final_message_graded": false,
+      "uses_mcp_or_apps": false,
+      "pi_opus_baseline_reward": 0.692462,
+      "pi_opus_steps": 115,
+      "pi_opus_exported_files": [
+        "filesystem/final_batch4__mechanical_task3_ct_heat_lcc__blind/output/submission.zip"
+      ],
+      "prompt_chars": 20879,
+      "prompt_preview": "You are working in `/filesystem/final_batch4__mechanical_task3_ct_heat_lcc__blind`. The project documents are under `/filesystem/final_batch4__mechanical_task3_ct_heat_lcc__blind/` (read `task.md` there first); write your deliverable to `/filesystem/final_batch4__mechanical_task3_ct_heat_lcc__blind/output/submission.zip`. \n\nWrite a first COMPLETE version of `output/submission.zip` within your first ~100 steps, then iterate on it in place: the last version on disk when the run ends is what gets graded, and a run that exhausts its step or token budget with no file scores 0. An imperfect early su"
+    },
+    {
+      "id": "cooling-water-flush-plan",
+      "title": "Flushing and passivation of a data hall's process cooling water",
+      "domain": "Mechanical engineering",
+      "grading": "checks",
+      "time_limit_min": 360,
+      "deliverables": [
+        "/filesystem/final_batch4__mechanical_task5_pcw_flush_mop__blind/output/submission.zip"
+      ],
+      "final_message_graded": false,
+      "uses_mcp_or_apps": false,
+      "pi_opus_baseline_reward": 0.461348,
+      "pi_opus_steps": 111,
+      "pi_opus_exported_files": [
+        "filesystem/final_batch4__mechanical_task5_pcw_flush_mop__blind/output/submission.zip"
+      ],
+      "prompt_chars": 13423,
+      "prompt_preview": "You are working in `/filesystem/final_batch4__mechanical_task5_pcw_flush_mop__blind`. The project documents are under `/filesystem/final_batch4__mechanical_task5_pcw_flush_mop__blind/` (read `task.md` there first); write your deliverable to `/filesystem/final_batch4__mechanical_task5_pcw_flush_mop__blind/output/submission.zip`.\n\nWrite a first COMPLETE version of `output/submission.zip` within your first ~100 steps, then iterate on it in place: the last version on disk when the run ends is what gets graded, and a run that exhausts its step or token budget with no file scores 0. An imperfect ear"
+    },
+    {
+      "id": "wind-diaphragm-shear",
+      "title": "Roof diaphragm shears and shear-wall loads for wind",
+      "domain": "Structural engineering",
+      "grading": "checks",
+      "time_limit_min": 360,
+      "deliverables": [
+        "/filesystem/final_batch4__structural_task5_wind_diaphragm_shear__blind/output/submission.zip"
+      ],
+      "final_message_graded": false,
+      "uses_mcp_or_apps": false,
+      "pi_opus_baseline_reward": 0.315873,
+      "pi_opus_steps": 111,
+      "pi_opus_exported_files": [
+        "filesystem/final_batch4__structural_task5_wind_diaphragm_shear__blind/output/submission.zip"
+      ],
+      "prompt_chars": 7974,
+      "prompt_preview": "You are working in `/filesystem/final_batch4__structural_task5_wind_diaphragm_shear__blind`. The project documents are under `/filesystem/final_batch4__structural_task5_wind_diaphragm_shear__blind/` (read `task.md` there first); write your deliverable to `/filesystem/final_batch4__structural_task5_wind_diaphragm_shear__blind/output/submission.zip`.\n\nWrite a first COMPLETE version of `output/submission.zip` within your first ~100 steps, then iterate on it in place: the last version on disk when the run ends is what gets graded, and a run that exhausts its step or token budget with no file score"
+    },
+    {
+      "id": "seismic-diaphragm-shear",
+      "title": "Seismic diaphragm shears and shear-wall loads",
+      "domain": "Structural engineering",
+      "grading": "checks",
+      "time_limit_min": 360,
+      "deliverables": [
+        "/filesystem/final_batch4__structural_task6_seismic_diaphragm_shear__blind/output/submission.zip"
+      ],
+      "final_message_graded": false,
+      "uses_mcp_or_apps": false,
+      "pi_opus_baseline_reward": 0.315966,
+      "pi_opus_steps": 94,
+      "pi_opus_exported_files": [
+        "filesystem/final_batch4__structural_task6_seismic_diaphragm_shear__blind/output/submission.zip"
+      ],
+      "prompt_chars": 6058,
+      "prompt_preview": "You are working in `/filesystem/final_batch4__structural_task6_seismic_diaphragm_shear__blind`. The project documents are under `/filesystem/final_batch4__structural_task6_seismic_diaphragm_shear__blind/` (read `task.md` there first); write your deliverable to `/filesystem/final_batch4__structural_task6_seismic_diaphragm_shear__blind/output/submission.zip`.\n\nWrite a first COMPLETE version of `output/submission.zip` within your first ~100 steps, then iterate on it in place: the last version on disk when the run ends is what gets graded, and a run that exhausts its step or token budget with no f"
+    },
+    {
+      "id": "roof-deck-design",
+      "title": "Roof deck design for gravity and lateral loads",
+      "domain": "Structural engineering",
+      "grading": "checks",
+      "time_limit_min": 360,
+      "deliverables": [
+        "/filesystem/final_batch4__structural_task7_roof_deck_design__blind/output/submission.zip"
+      ],
+      "final_message_graded": false,
+      "uses_mcp_or_apps": false,
+      "pi_opus_baseline_reward": 0.285714,
+      "pi_opus_steps": 97,
+      "pi_opus_exported_files": [
+        "filesystem/final_batch4__structural_task7_roof_deck_design__blind/output/submission.zip"
+      ],
+      "prompt_chars": 10454,
+      "prompt_preview": "You are working in `/filesystem/final_batch4__structural_task7_roof_deck_design__blind`. The project documents are under `/filesystem/final_batch4__structural_task7_roof_deck_design__blind/` (read `task.md` there first); write your deliverable to `/filesystem/final_batch4__structural_task7_roof_deck_design__blind/output/submission.zip`.\n\nWrite a first COMPLETE version of `output/submission.zip` within your first ~100 steps, then iterate on it in place: the last version on disk when the run ends is what gets graded, and a run that exhausts its step or token budget with no file scores 0. An impe"
+    },
+    {
+      "id": "fill-compaction-acceptance",
+      "title": "Acceptance of slab-on-grade fill compaction testing",
+      "domain": "Civil engineering",
+      "grading": "rubric",
+      "time_limit_min": 360,
+      "deliverables": [
+        "/filesystem/",
+        "/app/output/",
+        "/app/tools/.apps_data/"
+      ],
+      "final_message_graded": true,
+      "uses_mcp_or_apps": false,
+      "pi_opus_baseline_reward": 0.675926,
+      "pi_opus_steps": 58,
+      "pi_opus_exported_files": [
+        "filesystem/Fill_Placement_Records_BlockA_SlabOnGrade.xlsx",
+        "filesystem/Thelbridge_Materials_Acceptance_Fill_Compaction_2026-0708.docx",
+        "filesystem/Thelbridge_Materials_Acceptance_Record_TEMPLATE.docx"
+      ],
+      "prompt_chars": 1068,
+      "prompt_preview": "Item 054 on the verification register for Birchwood Village Expansion, Package A has to close before 07/20/2026. It covers the slab-on-grade fill compaction testing Vantree ran on 07/08/2026 and their Field Density Report SF-26-0708, issued the next day.\n\nWork those results against Specification Section 31 20 00, Earth Moving, and give me an acceptance determination. State the acceptance basis you are using, the limits it produces, and what in the record establishes that basis for this fill.\n\nCover the testing as well as the results. I want to know whether what was done and recorded is enough "
+    },
+    {
+      "id": "shoring-design-verification",
+      "title": "Verification of a revised shoring design ahead of an excavation",
+      "domain": "Civil engineering",
+      "grading": "rubric",
+      "time_limit_min": 360,
+      "deliverables": [
+        "/filesystem/",
+        "/app/output/",
+        "/app/tools/.apps_data/"
+      ],
+      "final_message_graded": true,
+      "uses_mcp_or_apps": false,
+      "pi_opus_baseline_reward": 0.516393,
+      "pi_opus_steps": 69,
+      "pi_opus_exported_files": [
+        "filesystem/Kesterline_31-SH-B_Rev2_Supplement_KE-L-2026-0713.pdf",
+        "filesystem/Thelbridge_Verification_Memo_Item048_BlockB.docx",
+        "filesystem/Thelbridge_Verification_Memo_TEMPLATE_v2.docx"
+      ],
+      "prompt_chars": 1417,
+      "prompt_preview": "Item 048 on our Package A register falls due on 07/20/2026, and the Block B plant-room excavation the Contractor has planned for 08/10/2026 cannot start until it is closed. I am taking it myself. Item 048 is the Kesterline shoring design for that excavation. Kesterline has since supplemented the sealed Rev.1 with Rev.2, sent under its letter KE-L-2026-0713, which is attached, and is asking for verification on that basis so that the excavation can go ahead. Verify the item on its current revision against the logged groundwater and subsurface conditions.\n\nWork it through against the project reco"
+    },
+    {
+      "id": "emergency-spillway-check",
+      "title": "Emergency spillway check behind a plan-check comment",
+      "domain": "Civil engineering",
+      "grading": "rubric",
+      "time_limit_min": 360,
+      "deliverables": [
+        "/filesystem/",
+        "/app/output/",
+        "/app/tools/.apps_data/"
+      ],
+      "final_message_graded": true,
+      "uses_mcp_or_apps": false,
+      "pi_opus_baseline_reward": 0.621622,
+      "pi_opus_steps": 68,
+      "pi_opus_exported_files": [
+        "filesystem/Memo_to_Callaway_Spillway_2026-10-31.docx"
+      ],
+      "prompt_chars": 1091,
+      "prompt_preview": "Dale's comment G-4 wants freeboard dimensioning, sizing calculations and apron details for the emergency spillway on C-9. Before I put the drainage lead on it I need to know whether the spillway as drawn holds up. Work it against the improvement plans and the QA/QC checklist in Design-Drafting, the master drainage study and the storm drain worksheets in Reports-Studies, and the Phase 2 comments and the flood control district acceptance letter in Correspondence/Agency. Tell me whether we can answer G-4 with what's on the sheet today and whether the revisions trigger an amendment to the accepted"
+    },
+    {
+      "id": "pre-application-capacity-response",
+      "title": "Response to a pre-application request for feeder capacity",
+      "domain": "Electrical engineering",
+      "grading": "rubric",
+      "time_limit_min": 360,
+      "deliverables": [
+        "/filesystem/",
+        "/app/output/",
+        "/app/tools/.apps_data/"
+      ],
+      "final_message_graded": true,
+      "uses_mcp_or_apps": true,
+      "pi_opus_baseline_reward": 0.230769,
+      "pi_opus_steps": 91,
+      "pi_opus_exported_files": [
+        "app/output/.helpers_cache/db_diff.log",
+        "app/output/.helpers_cache/db_diff.txt",
+        "filesystem/ALN-108_PreApplication_Response.docx"
+      ],
+      "prompt_chars": 968,
+      "prompt_preview": "The DER Program Office needs the written response to Northline Renewables' pre-application request dated 07/02/2025 on Feeder ALN-108, which asks for written confirmation of available capacity for a 3 MW pure-generation project, before the 08/15/2025 League response. Review 2025-07-02_PreApp_Request_ALN-108.pdf against 2025-07-14_Active_Queue_Report.xlsx and the DER Program records as they stand at 07/14/2025, including the Program Office's own case tracking, and issue the response the Program Office should send, with whatever it has to say about the figure. Record the call on the request's ca"
+    },
+    {
+      "id": "permission-to-operate-memo",
+      "title": "Permission-to-operate memo for an office complex's PV system",
+      "domain": "Electrical engineering",
+      "grading": "rubric",
+      "time_limit_min": 360,
+      "deliverables": [
+        "/filesystem/",
+        "/app/output/",
+        "/app/tools/.apps_data/"
+      ],
+      "final_message_graded": true,
+      "uses_mcp_or_apps": true,
+      "pi_opus_baseline_reward": 0.909091,
+      "pi_opus_steps": 90,
+      "pi_opus_exported_files": [
+        "app/output/.helpers_cache/db_diff.log",
+        "app/output/.helpers_cache/db_diff.txt",
+        "filesystem/Corwyn_PTO_Memo.docx"
+      ],
+      "prompt_chars": 1718,
+      "prompt_preview": "Lena Kovalchuk in the System Operations Center plans to issue Permission to Operate for Corwyn Office Complex PV (PXA-2023-0629) on 08/04/2025, the date Corwyn Realty Partners asked for. She has asked the DER Program Office whether anything on the record stands in the way, and she will issue or hold on the strength of the Office's answer.\n\nDraft a memo to Lena as a Word document, working from the record as it stands at 07/14/2025, for the Office's reviewing engineer (P.E.) to sign. Tell her whether Permission to Operate can issue on 08/04/2025, one way or the other, and give the basis. For any"
+    },
+    {
+      "id": "backfeed-energization-reply",
+      "title": "Reply on a community solar site's backfeed energization date",
+      "domain": "Electrical engineering",
+      "grading": "rubric",
+      "time_limit_min": 360,
+      "deliverables": [
+        "/filesystem/",
+        "/app/output/",
+        "/app/tools/.apps_data/"
+      ],
+      "final_message_graded": true,
+      "uses_mcp_or_apps": true,
+      "pi_opus_baseline_reward": 1.0,
+      "pi_opus_steps": 69,
+      "pi_opus_exported_files": [
+        "app/output/.helpers_cache/db_diff.log",
+        "app/output/.helpers_cache/db_diff.txt",
+        "filesystem/Halbray_Backfeed_Reply.docx"
+      ],
+      "prompt_chars": 1687,
+      "prompt_preview": "Imogen Strathe of Halbray Community Solar wrote to us on 07/09/2025 asking us to energize Halbray Field Solar Site 3 (PXA-2024-0002) from feeder ALN-159 on 07/29/2025 for its pre-PTO backfeed, and closed: \"Please confirm the date, or tell us what stands in the way.\" Her letter and Kelloway Township's permit for the installation are in Correspondence/, the site's executed agreement summary is in Contracts/, its construction records are in Equipment/ and Commissioning/, and the program standards are in Standards/.\n\nDraft our reply to her as a Word letter, working from the records as they stand a"
+    },
+    {
+      "id": "lv-cable-sizing",
+      "title": "Low-voltage wire schedule with voltage drop and duct-bank ampacity",
+      "domain": "Electrical engineering",
+      "grading": "checks-judge",
+      "time_limit_min": 360,
+      "deliverables": [
+        "/filesystem/electrical__lv_cable_sizing__blind/output/submission.zip",
+        "/filesystem/filesystem/electrical__lv_cable_sizing__blind/output/submission.zip"
+      ],
+      "final_message_graded": false,
+      "uses_mcp_or_apps": false,
+      "pi_opus_baseline_reward": 0.906575,
+      "pi_opus_steps": 76,
+      "pi_opus_exported_files": [
+        "filesystem/electrical__lv_cable_sizing__blind/output/submission.zip"
+      ],
+      "prompt_chars": 14301,
+      "prompt_preview": "You are working in `/filesystem/electrical__lv_cable_sizing__blind`. The project documents are under `/filesystem/electrical__lv_cable_sizing__blind/` (read `task.md` there first); write your deliverable to `/filesystem/electrical__lv_cable_sizing__blind/output/submission.zip`.\n\nWrite a first COMPLETE version of `output/submission.zip` within your first ~100 steps, then iterate on it in place: the last version on disk when the run ends is what gets graded, and a run that exhausts its step or token budget with no file scores 0. An imperfect early submission earns partial credit.\n\n# Low-voltage "
+    }
+  ]
+}

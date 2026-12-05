@@ -1,0 +1,1321 @@
+# Copyright 2026 PLE-Forge Contributors
+# Licensed under the Apache License, Version 2.0 (see LICENSE).
+
+"""PLE-Forge v1: Constraint-First Verified Engineering Agent Harness.
+
+Speaks the official PLE WebSocket serve protocol (v1) via `taskbridge.py` and
+targets any Google-sponsored `google-cloud/<id>` model (default:
+`google-cloud/gemini-4-neon`) or local OpenAI-compatible endpoint.
+
+Key architectural mechanisms:
+1. Zero-Token Workspace & Deliverable Contract Discovery (`discover_workspace`).
+2. Dual-mode Streamable-HTTP MCP tool integration (direct schemas or `mcp_find`
+   + `mcp_call` when catalogs exceed 40 KB / 120 tools).
+3. Streaming OpenAI-compatible HTTP client (`httpx`, proxy-aware) preserving
+   Gemini thought signatures (`extra_content`) and explicit Claude prompt-cache
+   breakpoints (`cache_control: {"type": "ephemeral"}`), while avoiding every
+   known HTTP 400 pitfall across Gemini 4 and Claude Opus 5.5.
+4. Deterministic Pre-Finish Artifact Gate (`verifier.py`) that intercepts
+   premature completion if expected deliverables are missing or corrupt.
+5. Fresh-context Independent Adversarial Verifier pass (`MAX_VERIFY_ROUNDS`)
+   enforcing hard constraints (G = 1) before objective optimization (O').
+6. Live frozen-price cost accounting and graceful timeout/cancel wrap-up.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import dataclasses
+import json
+import os
+import posixpath
+import re
+import time
+from typing import Any, Awaitable, Callable
+
+import httpx
+
+import taskbridge
+import verifier
+
+# ---------------------------------------------------------------------------
+# Runtime configuration (read from env; safe defaults for all 11 sponsored models)
+# ---------------------------------------------------------------------------
+
+MAX_EFFORT_MODELS = ("claude", "glm", "gpt-6", "deepseek-v4")
+RETRY_WAITS = (5, 15, 30, 60, 120)
+TOOL_RESULT_CHARS = 24_000
+DIRECT_MCP_CHARS = 40_000
+MAX_TOOLS = 120
+KEEP_RECENT_RESULTS = 12
+MAX_LIVE_IMAGES = 3
+MAX_CONCURRENT_TOOLS = 6
+COMPACT_COOLDOWN_TURNS = 8
+CUT_KEEP = 1000
+WRAP_UP_SEC = 210
+MIN_VERIFY_SEC = 180
+MAX_PREFINISH_REPAIRS = 3
+
+MUTATING_MCP_RE = re.compile(
+    r"(?:^|[_-])(create|add|new|insert|post|put|patch|update|edit|set|write|"
+    r"delete|remove|rm|drop|send|reply|submit|approve|reject|close|assign|move|upload)(?:[_-]|$)",
+    re.I,
+)
+
+CONTEXT_FULL_RE = re.compile(
+    r"context.?(length|window|size|limit)|maximum context|too many"
+    r" tokens|prompt is too long|maximum prompt length"
+    r"|exceed[^.]{0,40}(token|context)",
+    re.I,
+)
+
+# Fields handled explicitly when merging streamed OpenAI deltas; any extra field
+# (such as Gemini's `extra_content` thought signature) is preserved verbatim.
+_CALL_FIELDS = {"index", "id", "type", "function"}
+_FUNC_FIELDS = {"name", "arguments"}
+_DELTA_FIELDS = {
+    "role",
+    "content",
+    "tool_calls",
+    "function_call",
+    "refusal",
+    "audio",
+    "annotations",
+    "reasoning_content",
+    "reasoning",
+}
+
+SOLVER_SYSTEM = """You are PLE-Forge, a licensed-grade autonomous physical engineering agent operating inside an isolated Linux container (no internet access).
+Your tools act inside the container (`bash` starts in {workdir}, plus `read_file`, `view_image`, `write_file`, `edit_file`{mcp_clause}).
+
+MANDATORY ENGINEERING PROTOCOL:
+1. DOCUMENT GOVERNANCE FIRST: Before calculating anything, inspect the workspace inventory and read `task.md` / project briefs plus ALL correspondence (`.eml`, RFIs, addenda, memos). Identify which revision governs and ignore superseded revisions.
+2. TWO-STAGE VISUAL INSPECTION OF DRAWINGS & SCHEMATICS: Whenever the project includes engineering drawings, plans, sections, schedules, or schematics (`.png`, `.jpg`, `.pdf`), ALWAYS inspect the full sheet first via `view_image(path)` and then zoom into dense callout zones (plan grid, plan notes, schedules, title/revision block) using normalized `crop=[x0, y0, x1, y1]` — NEVER guess blurry callouts, grid letters, or revision dates from a downscaled overview.
+3. HARD CONSTRAINTS BEFORE OPTIMIZATION (G = 1 GATE): Many tasks score `0.4*p + 0.6*G*O'` where breaking ANY single hard safety, code, clearance, or schema constraint sets G = 0 and forfeits 60% of the score. List every hard constraint first and verify ALL of them programmatically with Python (`scipy`, `numpy`, `ifcopenshell`, `ezdxf`, `shapely`, `pulp`, `ortools`, `z3`, `openpyxl`, `python-docx`, `pymupdf`) — NEVER rely on mental math or eyeballing drawings.
+4. EARLY COMPLETE DRAFT: Write a complete, valid first version of every required deliverable well before the deadline (aim for <= 35% of time budget), then refine, optimize cost/objective O', and verify in place. Keep temporary scratch scripts under `/tmp/` so deliverable directories stay clean.
+5. REAL BINARY FORMATS, EXCEL CACHING & ISOLATED SCRIPT TESTING:
+   - CRITICAL EXCEL RULE: Graders read `.xlsx` via `openpyxl(..., data_only=True)`. NEVER leave uncached Excel formulas (they read as `None`!) or `TBD/TBA/TODO/XXX` placeholders — write explicit computed numeric values directly OR recalculate via `libreoffice --headless --convert-to xlsx` and verify with `data_only=True`.
+   - HEADLESS SCRIPT RULE: For any deliverable Python script (e.g., `output/solution.py`), verify it honors `sys.argv[1]` and has ZERO hidden relative-path reads from the workspace by copying it into `/tmp/ple_scratch_test/` and running it from that empty directory!
+   - CONSTRAINT REGISTER PRECISION: Only list verified governing clauses from active documents; never spam irrelevant or superseded clauses (precision-gated registers can void the entire register!).
+   - WORKSPACE HYGIENE: NEVER modify pristine input files and keep ALL temporary scratch scripts/images strictly under `/tmp/` (rubric graders diff the workspace!).
+6. FINAL AUDIT SUMMARY: When finished, reply without tool calls with a concise engineering sign-off listing every deliverable's exact path, key calculated quantities, hard-constraint verification results, and governing code references.
+
+{contract_block}
+You have about {minutes} minutes total."""
+
+VERIFIER_SYSTEM = """You are an independent Principal Engineer performing a cold QA/QC review inside an isolated Linux container (`bash` starts in {workdir}, read-only review; `view_image` and read-only MCP queries are available).
+DO NOT create or modify any deliverable files or external MCP records.
+Inspect every deliverable file on disk using Python/bash (and `view_image` for drawings/PDFs) and check against the original task requirements:
+1. Exact deliverable path(s), archive members, and file readability (including `.xlsx` formula errors inside `.zip`).
+2. Document governance: did the engineer apply the latest governing revision / email addendum / MCP database state?
+3. Hard constraints (G = 1): independently recompute governing numbers, units, safety factors, code clauses, and geometric clearances/clashes.
+4. Completeness: are all requested tables, narratives, schedules, MCP work packages, and assumptions present?
+If EVERY requirement and hard constraint holds cleanly, reply with the single word `PASS`.
+Otherwise reply with a concise numbered list of concrete, actionable defects (with exact file paths, failing values, and expected values) for the engineer to fix."""
+
+MCP_DIRECT_CLAUSE = ", and direct task MCP tools `<server>__<tool>`"
+MCP_CATALOG_CLAUSE = ", plus `mcp_find` and `mcp_call` for the task's local MCP apps"
+
+
+@dataclasses.dataclass
+class HarnessConfig:
+    """Runtime configuration parsed from environment variables."""
+
+    model_name: str = "gemini-4-neon"
+    model_base_url: str = ""
+    model_api_key: str = "none"
+    reasoning_effort: str = "high"
+    max_output_tokens: int = 32_000
+    compact_at_tokens: int = 160_000
+    max_verify_rounds: int = 2
+    enable_prefinish_gate: bool = True
+    enable_workspace_probe: bool = True
+    stream: bool = True
+    request_timeout_sec: float = 1740.0  # safely below 1800s egress idle timeout
+
+    @classmethod
+    def from_env(cls) -> "HarnessConfig":
+        model = os.environ.get("MODEL_NAME", "gemini-4-neon")
+        default_effort = (
+            "max"
+            if any(m in model.lower() for m in MAX_EFFORT_MODELS)
+            else "high"
+        )
+        effort = os.environ.get("REASONING_EFFORT") or default_effort
+        # Guard: Gemini 4 refuses/under-reasons on "max" via OpenAI chat route
+        if "gemini" in model.lower() and effort.lower() in ("max", "xhigh"):
+            effort = "high"
+        return cls(
+            model_name=model,
+            model_base_url=(
+                os.environ.get("MODEL_BASE_URL")
+                or os.environ.get("OPENAI_BASE_URL")
+                or ""
+            ).rstrip("/"),
+            model_api_key=(
+                os.environ.get("MODEL_API_KEY")
+                or os.environ.get("OPENAI_API_KEY")
+                or "none"
+            ),
+            reasoning_effort=effort,
+            max_output_tokens=int(os.environ.get("MAX_OUTPUT_TOKENS", "32000")),
+            compact_at_tokens=int(
+                os.environ.get("COMPACT_AT_TOKENS", "160000")
+            ),
+            max_verify_rounds=int(os.environ.get("MAX_VERIFY_ROUNDS", "2")),
+            enable_prefinish_gate=os.environ.get("ENABLE_PREFINISH_GATE", "1")
+            != "0",
+            enable_workspace_probe=os.environ.get("ENABLE_WORKSPACE_PROBE", "1")
+            != "0",
+            stream=os.environ.get("PLE_STREAM", "1") != "0",
+        )
+
+
+@dataclasses.dataclass
+class ModelReply:
+    """Normalized model turn result returned by an LLM backend."""
+
+    message: dict[str, Any]
+    finish_reason: str
+    input_tokens: int = 0
+    output_tokens: int = 0
+    cache_read_tokens: int = 0
+
+
+class ModelAPIError(Exception):
+    """HTTP or transport failure from the model endpoint."""
+
+    def __init__(self, message: str, status_code: int | None = None):
+        super().__init__(message)
+        self.status_code = status_code
+
+
+def mark_claude_cache(
+    messages: list[dict[str, Any]], model_name: str
+) -> list[dict[str, Any]]:
+    """Marks system prompt and latest message with Claude ephemeral cache breakpoints.
+
+    Non-Claude models (Gemini, OpenAI, GLM, etc.) cache prefixes automatically
+    and are returned unchanged.
+    """
+    if "claude" not in (model_name or "").lower() or not messages:
+        return messages
+    out = list(messages)
+    for idx in {0, len(out) - 1}:
+        msg = out[idx]
+        content = msg.get("content")
+        if isinstance(content, str) and content:
+            out[idx] = {
+                **msg,
+                "content": [
+                    {
+                        "type": "text",
+                        "text": content,
+                        "cache_control": {"type": "ephemeral"},
+                    }
+                ],
+            }
+        elif isinstance(content, list) and content:
+            blocks = list(content)
+            if isinstance(blocks[-1], dict):
+                blocks[-1] = {
+                    **blocks[-1],
+                    "cache_control": {"type": "ephemeral"},
+                }
+            out[idx] = {**msg, "content": blocks}
+        else:
+            out[idx] = {**msg, "cache_control": {"type": "ephemeral"}}
+    return out
+
+
+def build_chat_payload(
+    config: HarnessConfig,
+    messages: list[dict[str, Any]],
+    tools: list[dict[str, Any]],
+    tool_choice: str = "auto",
+) -> dict[str, Any]:
+    """Constructs a model-safe OpenAI Chat Completions payload.
+
+    Strictly avoids parameters rejected with HTTP 400 by Claude Opus 5.5
+    (`temperature`, `top_p`, `top_k`, `thinking.budget_tokens`, forced
+    `tool_choice`) or Gemini 4 (`thinkingBudget`, `reasoning_effort: max`),
+    and never attaches provider-hosted web/code tools.
+    """
+    payload: dict[str, Any] = {
+        "model": config.model_name,
+        "messages": mark_claude_cache(messages, config.model_name),
+        "max_completion_tokens": config.max_output_tokens,
+        "stream": config.stream,
+    }
+    if config.stream:
+        payload["stream_options"] = {"include_usage": True}
+    if tools:
+        payload["tools"] = tools
+        # Claude Opus 5.5 allows only "auto" or "none".
+        payload["tool_choice"] = "none" if tool_choice == "none" else "auto"
+    if config.reasoning_effort and not any(
+        k in config.model_name.lower() for k in ("llama", "gemma")
+    ):
+        payload["reasoning_effort"] = config.reasoning_effort
+    return payload
+
+
+def _merge_stream_chunks(chunks: list[dict[str, Any]]) -> ModelReply:
+    """Reassembles streamed OpenAI SSE chunks while preserving Gemini extra_content.
+
+    Handles both OpenAI/Anthropic (distinct `index` per parallel tool call) and
+    Google Gemini OpenAI-compat streaming (which often emits `index=0` or omits
+    `index` across multiple parallel tool calls, distinguishing them by `id`).
+    """
+    content_parts: list[str] = []
+    reasoning_parts: list[str] = []
+    extra_msg: dict[str, Any] = {}
+    calls: dict[int, dict[str, Any]] = {}
+    id_to_slot: dict[str, int] = {}
+    idx_to_slot: dict[int, int] = {}
+    finish_reason = ""
+    in_tok = out_tok = cache_tok = 0
+
+    for chunk in chunks:
+        usage = chunk.get("usage")
+        if isinstance(usage, dict):
+            in_tok = int(usage.get("prompt_tokens") or in_tok)
+            out_tok = int(usage.get("completion_tokens") or out_tok)
+            details = usage.get("prompt_tokens_details") or {}
+            if isinstance(details, dict):
+                cache_tok = int(details.get("cached_tokens") or cache_tok)
+        choices = chunk.get("choices") or []
+        if not choices:
+            continue
+        ch = choices[0]
+        if ch.get("finish_reason"):
+            finish_reason = str(ch["finish_reason"])
+        delta = ch.get("delta") or {}
+        if not isinstance(delta, dict):
+            continue
+        if isinstance(delta.get("content"), str):
+            content_parts.append(delta["content"])
+        if isinstance(delta.get("reasoning_content"), str):
+            reasoning_parts.append(delta["reasoning_content"])
+        for k, v in delta.items():
+            if k not in _DELTA_FIELDS and v is not None:
+                extra_msg[k] = v
+        for tc in delta.get("tool_calls") or []:
+            raw_idx = int(tc.get("index", 0))
+            tc_id = str(tc.get("id") or "")
+            if tc_id:
+                if tc_id in id_to_slot:
+                    slot = id_to_slot[tc_id]
+                else:
+                    slot = len(calls)
+                    id_to_slot[tc_id] = slot
+                    idx_to_slot[raw_idx] = slot
+            else:
+                if raw_idx in idx_to_slot:
+                    slot = idx_to_slot[raw_idx]
+                else:
+                    slot = len(calls)
+                    idx_to_slot[raw_idx] = slot
+            entry = calls.setdefault(
+                slot,
+                {
+                    "id": "",
+                    "type": "function",
+                    "function": {"name": "", "arguments": ""},
+                },
+            )
+            if tc_id:
+                entry["id"] = tc_id
+            if tc.get("type"):
+                entry["type"] = tc["type"]
+            for k, v in tc.items():
+                if k not in _CALL_FIELDS and v is not None:
+                    entry[k] = v
+            fn = tc.get("function") or {}
+            if isinstance(fn, dict):
+                if fn.get("name"):
+                    entry["function"]["name"] += fn["name"]
+                if fn.get("arguments"):
+                    entry["function"]["arguments"] += fn["arguments"]
+                for k, v in fn.items():
+                    if k not in _FUNC_FIELDS and v is not None:
+                        entry["function"][k] = v
+
+    msg: dict[str, Any] = {
+        "role": "assistant",
+        "content": "".join(content_parts) if content_parts else None,
+        **extra_msg,
+    }
+    if reasoning_parts:
+        msg["reasoning_content"] = "".join(reasoning_parts)
+    if calls:
+        msg["tool_calls"] = [calls[i] for i in sorted(calls)]
+    if msg["content"] is None and not calls:
+        msg["content"] = ""
+    return ModelReply(
+        message=msg,
+        finish_reason=finish_reason or "stop",
+        input_tokens=in_tok,
+        output_tokens=out_tok,
+        cache_read_tokens=cache_tok,
+    )
+
+
+class OpenAICompatClient:
+    """Async OpenAI-compatible HTTP client using httpx (respects HTTPS_PROXY)."""
+
+    def __init__(self, config: HarnessConfig):
+        self.config = config
+        self._client = httpx.AsyncClient(
+            timeout=httpx.Timeout(
+                connect=60.0,
+                read=config.request_timeout_sec,
+                write=120.0,
+                pool=60.0,
+            ),
+            trust_env=True,
+        )
+
+    async def aclose(self) -> None:
+        await self._client.aclose()
+
+    async def chat(
+        self,
+        messages: list[dict[str, Any]],
+        tools: list[dict[str, Any]],
+        tool_choice: str = "auto",
+    ) -> ModelReply:
+        url = f"{self.config.model_base_url}/chat/completions"
+        headers = {
+            "Authorization": f"Bearer {self.config.model_api_key}",
+            "Content-Type": "application/json",
+        }
+        payload = build_chat_payload(
+            self.config, messages, tools, tool_choice=tool_choice
+        )
+        try:
+            if self.config.stream:
+                chunks: list[dict[str, Any]] = []
+                async with self._client.stream(
+                    "POST", url, headers=headers, json=payload
+                ) as resp:
+                    if resp.status_code >= 400:
+                        body = (await resp.aread()).decode("utf-8", "replace")
+                        raise ModelAPIError(
+                            f"HTTP {resp.status_code}: {body[:500]}",
+                            status_code=resp.status_code,
+                        )
+                    async for line in resp.aiter_lines():
+                        if not line or not line.startswith("data:"):
+                            continue
+                        data = line[5:].strip()
+                        if data == "[DONE]":
+                            break
+                        try:
+                            chunks.append(json.loads(data))
+                        except ValueError:
+                            continue
+                if not chunks:
+                    raise ModelAPIError("stream ended with no chunks")
+                return _merge_stream_chunks(chunks)
+
+            resp = await self._client.post(url, headers=headers, json=payload)
+            if resp.status_code >= 400:
+                raise ModelAPIError(
+                    f"HTTP {resp.status_code}: {resp.text[:500]}",
+                    status_code=resp.status_code,
+                )
+            data = resp.json()
+            choice = (data.get("choices") or [{}])[0]
+            msg = choice.get("message") or {"role": "assistant", "content": ""}
+            usage = data.get("usage") or {}
+            details = usage.get("prompt_tokens_details") or {}
+            return ModelReply(
+                message=msg,
+                finish_reason=str(choice.get("finish_reason") or "stop"),
+                input_tokens=int(usage.get("prompt_tokens") or 0),
+                output_tokens=int(usage.get("completion_tokens") or 0),
+                cache_read_tokens=int(details.get("cached_tokens") or 0),
+            )
+        except httpx.HTTPError as exc:
+            raise ModelAPIError(f"transport error: {exc}", status_code=None) from exc
+
+
+# ---------------------------------------------------------------------------
+# Tool definitions & container execution
+# ---------------------------------------------------------------------------
+
+
+def _make_tool(
+    name: str, description: str, required: list[str], **properties: Any
+) -> dict[str, Any]:
+    return {
+        "type": "function",
+        "function": {
+            "name": name,
+            "description": description,
+            "parameters": {
+                "type": "object",
+                "properties": properties,
+                "required": required,
+            },
+        },
+    }
+
+
+BASE_TOOLS: list[dict[str, Any]] = [
+    _make_tool(
+        "bash",
+        "Run a bash command inside the task container (starts in workdir; files persist, cd/env do not).",
+        ["command"],
+        command={"type": "string"},
+        timeout_sec={"type": "integer", "description": "Timeout in seconds (1-600, default 120)."},
+    ),
+    _make_tool(
+        "read_file",
+        "Read a UTF-8 text file from the task container.",
+        ["path"],
+        path={"type": "string"},
+    ),
+    _make_tool(
+        "view_image",
+        "Visually inspect a PNG/JPG drawing, rendered CAD image, or specific PDF page (with optional normalized crop [x0,y0,x1,y1] in 0..1 to zoom into dense callouts).",
+        ["path"],
+        path={"type": "string"},
+        page={"type": "integer", "description": "1-based PDF page number (default 1; ignored for PNG/JPG)."},
+        crop={
+            "type": "array",
+            "items": {"type": "number"},
+            "description": "Optional normalized [x0, y0, x1, y1] box in [0, 1] to zoom into a region.",
+        },
+        max_dim={"type": "integer", "description": "Max width/height in pixels (default 2000)."},
+    ),
+    _make_tool(
+        "write_file",
+        "Create or overwrite a UTF-8 file in the task container (creates parent directories).",
+        ["path", "content"],
+        path={"type": "string"},
+        content={"type": "string"},
+        append={"type": "boolean"},
+    ),
+    _make_tool(
+        "edit_file",
+        "Replace exact unique text in a file inside the task container.",
+        ["path", "old_text", "new_text"],
+        path={"type": "string"},
+        old_text={"type": "string"},
+        new_text={"type": "string"},
+        replace_all={"type": "boolean"},
+    ),
+]
+
+READ_ONLY_TOOLS = BASE_TOOLS[:3]
+
+MCP_CATALOG_TOOLS: list[dict[str, Any]] = [
+    _make_tool(
+        "mcp_find",
+        "Search the task's MCP tool catalog by keyword to inspect names and JSON schemas.",
+        ["query"],
+        query={"type": "string"},
+    ),
+    _make_tool(
+        "mcp_call",
+        "Invoke a task MCP tool by server and tool name.",
+        ["server", "tool", "arguments"],
+        server={"type": "string"},
+        tool={"type": "string"},
+        arguments={"type": "object"},
+    ),
+]
+
+
+def clip_text(text: str, limit: int = TOOL_RESULT_CHARS) -> str:
+    if len(text) <= limit:
+        return text
+    half = limit // 2
+    return (
+        f"{text[:half]}\n[... {len(text) - limit} chars truncated ...]\n"
+        f"{text[-half:]}"
+    )
+
+
+class MCPHub:
+    """Manages Streamable-HTTP MCP servers exposed inside a PLE task container."""
+
+    def __init__(self) -> None:
+        self.clients: dict[str, taskbridge.MCPClient] = {}
+        self.catalog: list[tuple[str, dict[str, Any]]] = []
+        self.direct_map: dict[str, tuple[str, str]] = {}
+        self.mode: str = "none"  # none | direct | catalog
+        self.direct_tools: list[dict[str, Any]] = []
+
+    async def connect(self, session: taskbridge.Session) -> None:
+        for srv in session.mcp_servers:
+            name = str(srv.get("name") or "apps")
+            url = str(srv.get("url") or "")
+            if not url:
+                continue
+            client = taskbridge.MCPClient(session, url, client="ple-forge")
+            try:
+                await client.initialize()
+                tools = await client.list_tools()
+                self.clients[name] = client
+                for t in tools:
+                    if isinstance(t, dict) and t.get("name"):
+                        self.catalog.append((name, t))
+            except Exception as exc:
+                await session.log(f"mcp init failed for {name}: {exc}")
+
+        if not self.catalog:
+            self.mode = "none"
+            return
+
+        # Expose directly if compact enough; otherwise use mcp_find + mcp_call.
+        total_chars = sum(len(json.dumps(t)) for _, t in self.catalog)
+        if (
+            len(self.catalog) + len(BASE_TOOLS) <= MAX_TOOLS
+            and total_chars <= DIRECT_MCP_CHARS
+        ):
+            self.mode = "direct"
+            for srv_name, t in self.catalog:
+                fn_name = re.sub(
+                    r"[^A-Za-z0-9_-]", "_", f"{srv_name}__{t['name']}"
+                )[:64]
+                self.direct_map[fn_name] = (srv_name, t["name"])
+                schema = t.get("inputSchema") or {
+                    "type": "object",
+                    "properties": {},
+                }
+                self.direct_tools.append(
+                    {
+                        "type": "function",
+                        "function": {
+                            "name": fn_name,
+                            "description": str(t.get("description") or "")[:400],
+                            "parameters": schema,
+                        },
+                    }
+                )
+        else:
+            self.mode = "catalog"
+
+    def find(self, query: str) -> str:
+        terms = [w.lower() for w in re.split(r"\s+", query.strip()) if w]
+        hits = []
+        for srv, t in self.catalog:
+            hay = f"{srv} {t.get('name', '')} {t.get('description', '')}".lower()
+            if not terms or all(term in hay for term in terms):
+                hits.append({"server": srv, **t})
+        return clip_text(json.dumps(hits[:25], indent=2))
+
+    async def call(
+        self, server: str, tool_name: str, arguments: dict[str, Any]
+    ) -> str:
+        client = self.clients.get(server)
+        if client is None:
+            return f"error: unknown MCP server {server!r}"
+        res = await client.call_tool(tool_name, arguments)
+        return clip_text(json.dumps(res, ensure_ascii=False))
+
+
+async def discover_workspace(
+    session: taskbridge.Session, contract: verifier.DeliverableContract
+) -> tuple[str, dict[str, tuple[int, int]]]:
+    """Zero-token deterministic workspace probe executed before turn 1.
+
+    Returns (markdown_snapshot, initial_file_snapshot[path -> (size, mtime)]).
+    """
+    cmd = verifier.build_container_probe_script(session.workdir)
+    snapshot: dict[str, tuple[int, int]] = {}
+    try:
+        res = await session.exec(cmd, timeout_sec=45)
+        if res.get("exit_code") == 0 and res.get("output", "").strip():
+            data = json.loads(res["output"].strip().splitlines()[-1])
+            files = data.get("files") or []
+            pkgs = data.get("python_packages") or []
+            for f in files:
+                snapshot[str(f["path"])] = (int(f.get("size", 0)), int(f.get("mtime", 0)))
+            lines = [
+                f"## Workspace Snapshot (`{data.get('workdir', session.workdir)}`)",
+                f"- Files discovered: {data.get('file_count', len(files))}",
+                f"- Installed Python engineering libs: {', '.join(pkgs) or 'stdlib only'}",
+            ]
+            for f in files[:60]:
+                lines.append(f"  - `{f['path']}` ({f['size']} B)")
+            if len(files) > 60:
+                lines.append(f"  - ... ({len(files) - 60} more files; inspect via bash)")
+            return "\n".join(lines), snapshot
+    except Exception as exc:
+        await session.log(f"workspace probe skipped: {exc}")
+    return (
+        f"## Workspace Snapshot\n- workdir: `{session.workdir}`\n- {contract.to_prompt_block()}",
+        snapshot,
+    )
+
+
+async def run_container_prefinish_audit(
+    session: taskbridge.Session,
+    contract: verifier.DeliverableContract,
+    *,
+    initial_snapshot: dict[str, tuple[int, int]] | None = None,
+    mcp_calls_made: int = 0,
+) -> tuple[bool, str]:
+    """Runs zero-token deterministic deliverable integrity checks inside the container.
+
+    1. When explicit deliverable paths exist in `contract.required_files`, audits every
+       path (including deep inside-ZIP .xlsx/.pdf/.ifc/.py checks).
+    2. When no explicit deliverable path was parsed (free-form rubric tasks), diffs the
+       workspace against `initial_snapshot` to block zero-output premature completion and
+       audits every newly created/modified deliverable file.
+    """
+    audit_paths: list[str] = list(contract.required_files)
+    if not audit_paths and initial_snapshot is not None:
+        diff_cmd = verifier.build_container_diff_script(session.workdir, initial_snapshot)
+        try:
+            dres = await session.exec(diff_cmd, timeout_sec=45)
+            if dres.get("exit_code") == 0 and dres.get("output", "").strip():
+                ddata = json.loads(dres["output"].strip().splitlines()[-1])
+                changed = ddata.get("changed") or []
+                if not changed and mcp_calls_made == 0:
+                    return (
+                        False,
+                        "Deterministic Pre-Finish Audit: FAIL\n"
+                        "  [ERR] Zero files created/modified in workdir and zero MCP actions performed; "
+                        "cannot complete task with no gradable deliverables.",
+                    )
+                audit_paths = [
+                    str(c["path"])
+                    for c in changed
+                    if str(c["path"]).lower().endswith(
+                        (".zip", ".xlsx", ".docx", ".pdf", ".ifc", ".dxf", ".py", ".json")
+                    )
+                ][:20]
+        except Exception as exc:
+            await session.log(f"workspace diff skipped: {exc}")
+
+    if not audit_paths:
+        return True, "No explicit deliverable file issues detected (diff/MCP activity confirmed)."
+
+    cmd = verifier.build_container_audit_script(audit_paths)
+    try:
+        res = await session.exec(cmd, timeout_sec=60)
+        if res.get("exit_code") != 0:
+            return False, f"Audit script failed: {res.get('output', '')[:500]}"
+        raw = res.get("output", "").strip().splitlines()[-1]
+        data = json.loads(raw)
+        passed = bool(data.get("passed"))
+        findings = data.get("findings") or []
+        # Block submitting unmodified starter stubs (e.g., untouched output/solution.py or empty template model.ifc)
+        if initial_snapshot and contract.required_files:
+            for f in findings:
+                fp = str(f.get("path") or "")
+                prev = initial_snapshot.get(fp)
+                if prev is not None and f.get("size") == prev[0] and f.get("mtime", prev[1]) == prev[1]:
+                    f.setdefault("errors", []).append(
+                        "file is unmodified from initial starter stub (size & mtime unchanged)"
+                    )
+                    f["ok"] = False
+                    passed = False
+        lines = [f"Deterministic Pre-Finish Audit: {'PASS' if passed else 'FAIL'}"]
+        for f in findings:
+            mark = "OK" if f.get("ok") else "ERR"
+            lines.append(f"  [{mark}] {f['path']} ({f.get('size', 0)} bytes)")
+            for err in f.get("errors") or []:
+                lines.append(f"       ERROR: {err}")
+        return passed, "\n".join(lines)
+    except Exception as exc:
+        return False, f"Audit parsing error: {exc}"
+
+
+async def execute_tool(
+    session: taskbridge.Session,
+    mcp: MCPHub,
+    fn: dict[str, Any],
+    *,
+    read_only: bool = False,
+) -> tuple[str, dict[str, Any] | None]:
+    """Executes one model tool call inside the task container.
+
+    Returns (text_result, optional_image_attachment) where optional_image_attachment
+    is `{"label": str, "data_url": str}` when `view_image` succeeds.
+    """
+    name = str(fn.get("name") or "")
+    try:
+        args = json.loads(fn.get("arguments") or "{}")
+        if not isinstance(args, dict):
+            raise TypeError("arguments must be a JSON object")
+        fn["arguments"] = json.dumps(args, allow_nan=False)
+    except (TypeError, ValueError) as exc:
+        fn["arguments"] = "{}"
+        return f"error: invalid JSON tool arguments ({exc}); retry with valid JSON.", None
+
+    try:
+        if name == "bash":
+            timeout = int(args.get("timeout_sec") or 120)
+            timeout = max(1, min(timeout, 600))
+            res = await session.exec(str(args["command"]), timeout_sec=timeout)
+            return clip_text(f"exit_code={res['exit_code']}\n{res['output']}"), None
+        if name == "read_file":
+            raw = await session.read_file(str(args["path"]))
+            return clip_text(raw.decode("utf-8", "replace")), None
+        if name == "view_image":
+            img_path = str(args["path"])
+            page_num = int(args["page"]) if args.get("page") is not None else None
+            crop = args.get("crop") if isinstance(args.get("crop"), list) else None
+            max_dim = int(args.get("max_dim") or 2000)
+            cmd = verifier.build_container_image_script(
+                img_path, page=page_num, crop=crop, max_dim=max_dim
+            )
+            res = await session.exec(cmd, timeout_sec=60)
+            if res.get("exit_code") == 0 and res.get("output", "").strip():
+                last_line = res["output"].strip().splitlines()[-1]
+                payload = json.loads(last_line)
+                if payload.get("ok") and payload.get("b64"):
+                    mime = str(payload.get("mime") or "image/png")
+                    data_url = f"data:{mime};base64,{payload['b64']}"
+                    desc = (
+                        f"Loaded visual image `{img_path}` "
+                        f"({payload.get('width', 0)}x{payload.get('height', 0)}, "
+                        f"page {payload.get('page', 1)}/{payload.get('total_pages', 1)}, "
+                        f"{payload.get('bytes', 0)} bytes)"
+                    )
+                    if crop:
+                        desc += f" crop={crop}"
+                    return desc, {"label": desc, "data_url": data_url}
+                return f"error: view_image failed: {payload.get('error', 'unknown error')}", None
+            # Fallback for direct PNG/JPG read when python3 helper is unavailable
+            if img_path.lower().endswith((".png", ".jpg", ".jpeg", ".webp")):
+                raw = await session.read_file(img_path)
+                if len(raw) <= 2_500_000:
+                    mime = "image/jpeg" if img_path.lower().endswith((".jpg", ".jpeg")) else "image/png"
+                    data_url = f"data:{mime};base64,{base64.b64encode(raw).decode('ascii')}"
+                    desc = f"Loaded raw image `{img_path}` ({len(raw)} bytes)"
+                    return desc, {"label": desc, "data_url": data_url}
+            return f"error: view_image exec failed: {res.get('output', '')[:400]}", None
+        if name == "write_file":
+            if read_only:
+                return "error: write_file is blocked in read-only verifier mode", None
+            n = await session.write_file(
+                str(args["path"]),
+                str(args["content"]),
+                append=bool(args.get("append", False)),
+            )
+            return f"wrote {n} bytes to {args['path']}", None
+        if name == "edit_file":
+            if read_only:
+                return "error: edit_file is blocked in read-only verifier mode", None
+            path = str(args["path"])
+            old = str(args["old_text"])
+            new = str(args["new_text"])
+            rep_all = bool(args.get("replace_all", False))
+            text = (await session.read_file(path)).decode("utf-8", "replace")
+            count = text.count(old)
+            if count == 0:
+                return f"error: old_text not found in {path}", None
+            if count > 1 and not rep_all:
+                return (
+                    f"error: old_text matched {count} times in {path};"
+                    " pass replace_all=true or provide more context",
+                    None,
+                )
+            updated = text.replace(old, new) if rep_all else text.replace(old, new, 1)
+            n = await session.write_file(path, updated)
+            return f"edited {path} ({count if rep_all else 1} replacement(s), {n} bytes)", None
+        if name == "mcp_find":
+            return mcp.find(str(args.get("query") or "")), None
+        if name == "mcp_call":
+            tname = str(args["tool"])
+            if read_only and MUTATING_MCP_RE.search(tname):
+                return f"error: mutating MCP tool {tname!r} is blocked in read-only verifier mode", None
+            return (
+                await mcp.call(
+                    str(args["server"]),
+                    tname,
+                    dict(args.get("arguments") or {}),
+                ),
+                None,
+            )
+        if name in mcp.direct_map:
+            srv, tool_name = mcp.direct_map[name]
+            if read_only and MUTATING_MCP_RE.search(tool_name):
+                return f"error: mutating MCP tool {tool_name!r} is blocked in read-only verifier mode", None
+            return await mcp.call(srv, tool_name, args), None
+        return f"error: unknown tool {name!r}", None
+    except (taskbridge.TaskError, KeyError, ValueError, json.JSONDecodeError) as exc:
+        return f"error: {type(exc).__name__}: {exc}", None
+
+
+def compact_old_tool_results(messages: list[dict[str, Any]]) -> int:
+    """Shortens older tool outputs and prunes older base64 images to preserve context & cost."""
+    pruned = 0
+    # 1. Prune older multimodal image_url frames beyond the most recent MAX_LIVE_IMAGES
+    img_msg_indices = [
+        i
+        for i, m in enumerate(messages)
+        if m.get("role") == "user"
+        and isinstance(m.get("content"), list)
+        and any(isinstance(b, dict) and b.get("type") == "image_url" for b in m["content"])
+    ]
+    if len(img_msg_indices) > MAX_LIVE_IMAGES:
+        for idx in img_msg_indices[:-MAX_LIVE_IMAGES]:
+            labels = [
+                b.get("text", "")
+                for b in messages[idx]["content"]
+                if isinstance(b, dict) and b.get("type") == "text"
+            ]
+            messages[idx]["content"] = (
+                " ".join(labels).strip() + " [earlier image pruned to preserve token budget]"
+            )
+            pruned += 1
+
+    # 2. Shorten older long tool outputs
+    tool_indices = [
+        i
+        for i, m in enumerate(messages)
+        if m.get("role") == "tool"
+        and isinstance(m.get("content"), str)
+        and len(m["content"]) > 2 * CUT_KEEP
+    ]
+    if len(tool_indices) <= KEEP_RECENT_RESULTS:
+        cut = tool_indices[: max(1, len(tool_indices) // 2)] if tool_indices else []
+    else:
+        cut = tool_indices[:-KEEP_RECENT_RESULTS]
+    for idx in cut:
+        messages[idx]["content"] = (
+            messages[idx]["content"][:CUT_KEEP]
+            + "\n[... truncated older tool output to save context ...]"
+        )
+        pruned += 1
+    return pruned
+
+
+class PLEForgeHarness:
+    """Core stateful agent orchestrator for a single PLE task session."""
+
+    def __init__(
+        self,
+        config: HarnessConfig,
+        llm_client: Any | None = None,
+    ):
+        self.config = config
+        self._owns_client = llm_client is None
+        self.llm = llm_client or OpenAICompatClient(config)
+        self.total_cost_usd = 0.0
+        self.total_calls = 0
+        self.total_input_tokens = 0
+        self.total_cache_read_tokens = 0
+        self.mcp_calls_made = 0
+        self._last_compact_call = -COMPACT_COOLDOWN_TURNS
+
+    async def aclose(self) -> None:
+        if self._owns_client and hasattr(self.llm, "aclose"):
+            await self.llm.aclose()
+
+    async def _call_model(
+        self,
+        session: taskbridge.Session,
+        messages: list[dict[str, Any]],
+        tools: list[dict[str, Any]],
+        tool_choice: str,
+        until_sec: float,
+    ) -> ModelReply:
+        waits = iter(RETRY_WAITS)
+        while True:
+            left = session.time_left()
+            call_timeout: float | None = None
+            if left is not None:
+                budget = max(5.0, left - until_sec) if tool_choice != "none" else max(5.0, min(WRAP_UP_SEC, left))
+                call_timeout = budget
+            try:
+                chat_task = asyncio.create_task(
+                    self.llm.chat(messages, tools, tool_choice=tool_choice)
+                )
+                cancel_task = asyncio.create_task(session.cancelled.wait())
+                try:
+                    done_set, pending = await asyncio.wait(
+                        {chat_task, cancel_task},
+                        timeout=call_timeout,
+                        return_when=asyncio.FIRST_COMPLETED,
+                    )
+                    for p in pending:
+                        p.cancel()
+                    if not done_set:
+                        raise asyncio.TimeoutError()
+                    if cancel_task in done_set and session.cancelled.is_set():
+                        raise taskbridge.Cancelled()
+                    reply = chat_task.result()
+                finally:
+                    if not cancel_task.done():
+                        cancel_task.cancel()
+                    if not chat_task.done():
+                        chat_task.cancel()
+            except ModelAPIError as exc:
+                if exc.status_code == 400 and CONTEXT_FULL_RE.search(str(exc)):
+                    n = compact_old_tool_results(messages)
+                    if n > 0:
+                        await session.log(f"context overflow recovered: compacted {n} tool outputs")
+                        continue
+                    raise
+                wait = next(waits, None)
+                if wait is None or not (
+                    exc.status_code is None
+                    or exc.status_code in (408, 409, 429)
+                    or exc.status_code >= 500
+                ):
+                    raise
+                await session.log(f"retrying model error ({exc}) in {wait}s")
+                await asyncio.sleep(wait)
+                continue
+
+            self.total_calls += 1
+            if reply.input_tokens or reply.output_tokens:
+                self.total_input_tokens += reply.input_tokens
+                self.total_cache_read_tokens += reply.cache_read_tokens
+                call_cost = verifier.estimate_cost_usd(
+                    self.config.model_name,
+                    reply.input_tokens,
+                    reply.output_tokens,
+                    reply.cache_read_tokens,
+                )
+                self.total_cost_usd = round(self.total_cost_usd + call_cost, 6)
+                await session.usage(
+                    self.config.model_name,
+                    input_tokens=reply.input_tokens,
+                    output_tokens=reply.output_tokens,
+                    cache_read_tokens=reply.cache_read_tokens,
+                )
+                if (
+                    reply.input_tokens >= self.config.compact_at_tokens
+                    and (self.total_calls - self._last_compact_call) >= COMPACT_COOLDOWN_TURNS
+                ):
+                    n_comp = compact_old_tool_results(messages)
+                    if n_comp > 0:
+                        self._last_compact_call = self.total_calls
+                        await session.log(f"proactive compaction pruned {n_comp} items (prefix-cache cooldown={COMPACT_COOLDOWN_TURNS})")
+            return reply
+
+    async def _run_loop(
+        self,
+        session: taskbridge.Session,
+        mcp: MCPHub,
+        messages: list[dict[str, Any]],
+        tools: list[dict[str, Any]],
+        until_sec: float,
+        *,
+        contract: verifier.DeliverableContract | None = None,
+        initial_snapshot: dict[str, tuple[int, int]] | None = None,
+        enable_prefinish: bool = False,
+        record_final: bool = False,
+        read_only: bool = False,
+        max_turns: int = 220,
+    ) -> str:
+        prefinish_repairs = 0
+        nudged_draft = False
+        total_budget = session.time_left()
+        sem = asyncio.Semaphore(MAX_CONCURRENT_TOOLS)
+
+        for _ in range(max_turns):
+            left = session.time_left()
+            wrap_up = left is not None and left <= until_sec
+            if wrap_up:
+                messages.append(
+                    {
+                        "role": "user",
+                        "content": (
+                            "Time budget for this phase is reached. Stop tool"
+                            " calls and write a concise summary of deliverables"
+                            " written on disk and key results."
+                        ),
+                    }
+                )
+            elif (
+                record_final
+                and not nudged_draft
+                and total_budget is not None
+                and total_budget >= 600
+                and left is not None
+                and left <= total_budget * 0.65
+            ):
+                nudged_draft = True
+                messages.append(
+                    {
+                        "role": "user",
+                        "content": (
+                            "Milestone checkpoint (~35% elapsed): ensure a"
+                            " complete valid first draft of all required"
+                            " deliverables is written to disk now, then"
+                            " verify hard constraints and optimize."
+                        ),
+                    }
+                )
+
+            try:
+                reply = await self._call_model(
+                    session,
+                    messages,
+                    tools,
+                    tool_choice="none" if wrap_up else "auto",
+                    until_sec=until_sec,
+                )
+            except asyncio.TimeoutError:
+                return session.final_message or "Timed out during model call."
+
+            msg = dict(reply.message)
+            text = (msg.get("content") or "").strip() if isinstance(msg.get("content"), str) else ""
+            if record_final and text:
+                session.final_message = text
+
+            tool_calls = msg.get("tool_calls") or []
+            if wrap_up or not tool_calls:
+                msg.pop("tool_calls", None)
+                messages.append(msg)
+
+                # Deterministic Pre-Finish Artifact Gate (explicit paths OR rubric diff gate)
+                if (
+                    not wrap_up
+                    and enable_prefinish
+                    and contract is not None
+                    and (contract.required_files or initial_snapshot is not None)
+                    and prefinish_repairs < MAX_PREFINISH_REPAIRS
+                ):
+                    ok, report = await run_container_prefinish_audit(
+                        session,
+                        contract,
+                        initial_snapshot=initial_snapshot,
+                        mcp_calls_made=self.mcp_calls_made,
+                    )
+                    await session.log(report)
+                    if not ok:
+                        prefinish_repairs += 1
+                        messages.append(
+                            {
+                                "role": "user",
+                                "content": (
+                                    "PRE-FINISH VERIFIER BLOCKED COMPLETION."
+                                    " Required deliverable checks failed:\n"
+                                    f"{report}\n\nFix every ERROR above, verify"
+                                    " the file(s) on disk, then provide your"
+                                    " final engineering summary."
+                                ),
+                            }
+                        )
+                        continue
+                return text
+
+            messages.append(msg)
+
+            async def _run_one(tc: dict[str, Any]) -> tuple[str, str, dict[str, Any] | None]:
+                fn = tc["function"]
+                tname = str(fn.get("name") or "")
+                await session.log(f"tool {tname} {str(fn.get('arguments', ''))[:160]}")
+                async with sem:
+                    res_str, img_att = await execute_tool(session, mcp, fn, read_only=read_only)
+                if tname in ("mcp_call",) or tname in mcp.direct_map:
+                    if not res_str.startswith("error:"):
+                        self.mcp_calls_made += 1
+                return tc["id"], res_str, img_att
+
+            if len(tool_calls) > 1:
+                batch_results = await asyncio.gather(*(_run_one(tc) for tc in tool_calls))
+            else:
+                batch_results = [await _run_one(tool_calls[0])]
+
+            attached_images: list[dict[str, Any]] = []
+            for tc_id, result_str, img_att in batch_results:
+                messages.append(
+                    {
+                        "role": "tool",
+                        "tool_call_id": tc_id,
+                        "content": result_str,
+                    }
+                )
+                if img_att is not None:
+                    attached_images.append(img_att)
+
+            if left is not None and messages[-1]["role"] == "tool":
+                rem_min = max(0, int((session.time_left() or 0) // 60))
+                messages[-1]["content"] += f"\n[{rem_min} min remaining]"
+
+            if attached_images:
+                blocks: list[dict[str, Any]] = []
+                for att in attached_images:
+                    blocks.append({"type": "text", "text": f"[Visual inspection: {att['label']}]"})
+                    blocks.append({"type": "image_url", "image_url": {"url": att["data_url"]}})
+                messages.append({"role": "user", "content": blocks})
+                # Keep live image count bounded so vision calls stay Pareto-efficient
+                img_count = sum(
+                    1
+                    for m in messages
+                    if m.get("role") == "user"
+                    and isinstance(m.get("content"), list)
+                    and any(isinstance(b, dict) and b.get("type") == "image_url" for b in m["content"])
+                )
+                if img_count > MAX_LIVE_IMAGES:
+                    compact_old_tool_results(messages)
+
+        return session.final_message or "Reached max turns."
+
+    async def solve(self, session: taskbridge.Session) -> str:
+        """Executes the full PLE-Forge v2 pipeline for one WebSocket task session."""
+        contract = verifier.extract_deliverable_contract(
+            session.instruction, session.workdir
+        )
+        mcp = MCPHub()
+        await mcp.connect(session)
+
+        if self.config.enable_workspace_probe:
+            probe_md, initial_snapshot = await discover_workspace(session, contract)
+        else:
+            probe_md = f"workdir: `{session.workdir}`"
+            initial_snapshot = None
+
+        if mcp.mode == "direct":
+            solver_tools = BASE_TOOLS + mcp.direct_tools
+            mcp_clause = MCP_DIRECT_CLAUSE
+            verifier_tools = READ_ONLY_TOOLS + [
+                t for t in mcp.direct_tools if not MUTATING_MCP_RE.search(t["function"]["name"])
+            ]
+        elif mcp.mode == "catalog":
+            solver_tools = BASE_TOOLS + MCP_CATALOG_TOOLS
+            mcp_clause = MCP_CATALOG_CLAUSE
+            verifier_tools = READ_ONLY_TOOLS + MCP_CATALOG_TOOLS
+        else:
+            solver_tools = list(BASE_TOOLS)
+            mcp_clause = ""
+            verifier_tools = list(READ_ONLY_TOOLS)
+
+        total_sec = session.time_left()
+        minutes = int(total_sec // 60) if total_sec is not None else 360
+        eff_wrap_up = (
+            min(float(WRAP_UP_SEC), max(15.0, total_sec * 0.15))
+            if total_sec is not None
+            else float(WRAP_UP_SEC)
+        )
+        eff_min_verify = (
+            min(float(MIN_VERIFY_SEC), max(20.0, total_sec * 0.20))
+            if total_sec is not None
+            else float(MIN_VERIFY_SEC)
+        )
+        verify_reserve = (
+            min(total_sec * 0.25, 2400.0)
+            if total_sec is not None and total_sec > (eff_wrap_up + eff_min_verify)
+            else eff_wrap_up
+        )
+
+        sys_prompt = SOLVER_SYSTEM.format(
+            workdir=session.workdir,
+            mcp_clause=mcp_clause,
+            contract_block=contract.to_prompt_block(),
+            minutes=minutes,
+        )
+        user_prompt = f"{session.instruction}\n\n{probe_md}"
+        work_msgs: list[dict[str, Any]] = [
+            {"role": "system", "content": sys_prompt},
+            {"role": "user", "content": user_prompt},
+        ]
+
+        summary = await self._run_loop(
+            session,
+            mcp,
+            work_msgs,
+            solver_tools,
+            until_sec=verify_reserve if self.config.max_verify_rounds > 0 else eff_wrap_up,
+            contract=contract,
+            initial_snapshot=initial_snapshot,
+            enable_prefinish=self.config.enable_prefinish_gate,
+            record_final=True,
+        )
+
+        # Stage E: Fresh-context independent adversarial verifier loop (with vision + read-only MCP).
+        for rnd in range(self.config.max_verify_rounds):
+            left = session.time_left()
+            if left is not None and left < eff_wrap_up + eff_min_verify:
+                break
+            audit_ok, audit_report = await run_container_prefinish_audit(
+                session,
+                contract,
+                initial_snapshot=initial_snapshot,
+                mcp_calls_made=self.mcp_calls_made,
+            )
+            v_msgs: list[dict[str, Any]] = [
+                {
+                    "role": "system",
+                    "content": VERIFIER_SYSTEM.format(workdir=session.workdir),
+                },
+                {
+                    "role": "user",
+                    "content": (
+                        f"## Task Instruction\n{session.instruction}\n\n"
+                        f"## Deterministic Audit\n{audit_report}\n\n"
+                        f"## Engineer's Summary\n{summary}"
+                    ),
+                },
+            ]
+            verdict = await self._run_loop(
+                session,
+                mcp,
+                v_msgs,
+                verifier_tools,
+                until_sec=eff_wrap_up + min(60.0, eff_min_verify * 0.5),
+                record_final=False,
+                read_only=True,
+                max_turns=30,
+            )
+            await session.log(f"verifier round {rnd + 1}: {verdict[:400]}")
+            if audit_ok and verdict.strip("*_. \r\n\t").upper() in ("", "PASS"):
+                break
+            if session.time_left() is not None and session.time_left() <= eff_wrap_up + 20.0:
+                break
+            work_msgs.append(
+                {
+                    "role": "user",
+                    "content": (
+                        "An independent principal engineer audited your"
+                        f" deliverables and found these issues:\n{verdict}\n\n"
+                        "Fix every issue, re-verify hard constraints and files"
+                        " on disk, then reply with your updated final summary."
+                    ),
+                }
+            )
+            summary = (
+                await self._run_loop(
+                    session,
+                    mcp,
+                    work_msgs,
+                    solver_tools,
+                    until_sec=eff_wrap_up,
+                    contract=contract,
+                    initial_snapshot=initial_snapshot,
+                    enable_prefinish=self.config.enable_prefinish_gate,
+                    record_final=True,
+                )
+                or summary
+            )
+
+        cache_pct = (
+            100.0 * self.total_cache_read_tokens / max(self.total_input_tokens, 1)
+        )
+        await session.log(
+            f"PLE-Forge v2 finished: calls={self.total_calls} "
+            f"cache_hit={cache_pct:.1f}% est_cost_usd=${self.total_cost_usd:.4f}"
+        )
+        return summary or session.final_message
+
+
+async def solve(session: taskbridge.Session) -> str:
+    """Top-level `taskbridge.run(solve)` callback."""
+    cfg = HarnessConfig.from_env()
+    harness = PLEForgeHarness(cfg)
+    try:
+        return await harness.solve(session)
+    finally:
+        await harness.aclose()
+
+
+def main() -> None:
+    taskbridge.run(solve)
+
+
+if __name__ == "__main__":
+    main()

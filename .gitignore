@@ -1,0 +1,10 @@
+# Strict compliance: NEVER commit gated HF PLE dev dataset files or upstream mirrors
+data/hf_meta/
+data/sample_task_briefs.md
+upstream-ple/
+upstream-submission-template/
+__pycache__/
+*.pyc
+.pytest_cache/
+.venv/
+*.log

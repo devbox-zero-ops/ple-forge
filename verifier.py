@@ -1,0 +1,897 @@
+# Copyright 2026 PLE-Forge Contributors
+# Licensed under the Apache License, Version 2.0 (see LICENSE).
+
+"""Deterministic engineering deliverable verification and frozen-price cost accounting.
+
+Fair-play note: This module contains strictly general-purpose engineering checks
+(file existence, archive/CAD/BIM/spreadsheet/document integrity, Excel formula
+error detection, Python syntax verification, and frozen model pricing). It never
+fingerprints or hardcodes any benchmark task.
+"""
+
+from __future__ import annotations
+
+import dataclasses
+import json
+import os
+import pathlib
+import posixpath
+import py_compile
+import re
+import zipfile
+from typing import Any
+
+# Frozen Stage 2 competition pricing (USD per 1M tokens) from official Kaggle
+# announcement (Discussion #761530, Addison Howard, Kaggle Staff).
+# Format: (input_per_1m, output_per_1m, cached_input_per_1m_or_none)
+FROZEN_PRICING: dict[str, tuple[float, float, float | None]] = {
+    "gemini-4-carbon": (4.00, 20.00, 0.20),
+    "gemini-4-neon": (3.00, 15.00, 0.15),
+    "gemini-4-hydrogen": (1.50, 7.50, 0.075),
+    "gemini-4-argon": (4.00, 20.00, 0.20),
+    "gemini-3.8-flash": (1.50, 7.50, 0.15),
+    "gemini-3.1-pro-preview": (2.00, 12.00, 0.20),
+    "gemma-4-26b": (0.15, 0.60, 0.015),
+    "claude-opus-5-5": (4.00, 20.00, 0.20),
+    "gpt-oss-120b": (0.09, 0.36, None),
+    "glm-5.2": (1.40, 4.40, 0.14),
+    "llama-4-maverick": (0.35, 1.15, None),
+}
+
+# Gemini 3.1 Pro >200k prompt context tier from Discussion #761530.
+GEMINI_31_PRO_OVER_200K = (4.00, 18.00, 0.40)
+
+EXCEL_ERROR_TOKENS = frozenset({
+    "#REF!",
+    "#DIV/0!",
+    "#VALUE!",
+    "#NAME?",
+    "#N/A",
+    "#NUM!",
+    "#NULL!",
+})
+PLACEHOLDER_CELL_RE = re.compile(r"^\s*(tbd|tba|todo|xxx+|\?\?\+)\s*$", re.I)
+
+MAX_DELIVERABLE_BYTES = 95 * 1024 * 1024  # 95 MiB (kit/artifacts.py limit)
+
+_DELIVERABLE_EXTS = (
+    ".zip",
+    ".ifc",
+    ".dxf",
+    ".docx",
+    ".xlsx",
+    ".pdf",
+    ".py",
+    ".json",
+    ".csv",
+    ".md",
+    ".txt",
+)
+
+# Regex capturing explicit output file paths mentioned in instructions, e.g.
+# `/app/hello.txt`, `/filesystem/.../output/submission.zip`, `submission/model.ifc`,
+# `output/solution.py`.
+_PATH_TOKEN_RE = re.compile(
+    r"(?:^|[\s`\"'(])"
+    r"((?:/[A-Za-z0-9._/@+-]+|(?:output|submission|deliverables?)/[A-Za-z0-9._/@+-]+)"
+    r"\.(?:zip|ifc|dxf|docx|xlsx|pdf|py|json|csv|md|txt))"
+    r"(?=$|[\s`\"'),.;:])"
+)
+
+# Phrases that strongly signal a deliverable target path vs an input reference file.
+_TARGET_CONTEXT_RE = re.compile(
+    r"(?:write|save|deliver|output|create|generate|produce|submit|place|put|store|export)"
+    r"[^\n]{0,180}",
+    re.IGNORECASE,
+)
+
+
+def normalize_model_key(model_name: str) -> str:
+    """Normalizes `google-cloud/<id>` or `<id>` into a `FROZEN_PRICING` key."""
+    key = (model_name or "").strip().lower()
+    if "/" in key:
+        key = key.split("/", 1)[1]
+    return key
+
+
+def estimate_cost_usd(
+    model_name: str,
+    input_tokens: int,
+    output_tokens: int,
+    cache_read_tokens: int = 0,
+) -> float:
+    """Computes frozen competition cost in USD for a single model call.
+
+    Per `docs/protocol.md` & `sample_submissions/hermes-opus/serve.py`,
+    `input_tokens` includes cached prompt tokens (`cache_read_tokens`), so
+    uncached input tokens = `max(0, input_tokens - cache_read_tokens)`.
+    """
+    key = normalize_model_key(model_name)
+    pricing = FROZEN_PRICING.get(key)
+    if pricing is None:
+        return 0.0
+    if key == "gemini-3.1-pro-preview" and input_tokens > 200_000:
+        in_rate, out_rate, cache_rate = GEMINI_31_PRO_OVER_200K
+    else:
+        in_rate, out_rate, cache_rate = pricing
+
+    total_in = max(0, int(input_tokens))
+    cached = min(total_in, max(0, int(cache_read_tokens)))
+    out_tok = max(0, int(output_tokens))
+
+    if cache_rate is None:
+        in_cost = (total_in / 1_000_000.0) * in_rate
+    else:
+        uncached = total_in - cached
+        in_cost = (uncached / 1_000_000.0) * in_rate + (
+            cached / 1_000_000.0
+        ) * cache_rate
+    out_cost = (out_tok / 1_000_000.0) * out_rate
+    return round(in_cost + out_cost, 6)
+
+
+@dataclasses.dataclass(frozen=True)
+class DeliverableContract:
+    """Extracted expected deliverable paths & directories from a task prompt."""
+
+    workdir: str
+    required_files: tuple[str, ...]
+    expected_extensions: tuple[str, ...]
+
+    def to_prompt_block(self) -> str:
+        """Formats the contract as a compact prompt checklist."""
+        if not self.required_files:
+            return (
+                "No single hard-coded file path was auto-extracted; carefully"
+                " verify the exact deliverable path(s), filenames, and formats"
+                " stated in the task instruction and project docs (e.g. task.md)."
+            )
+        lines = ["Auto-detected candidate deliverable path(s) to verify before finishing:"]
+        for p in self.required_files:
+            lines.append(f"  - `{p}`")
+        return "\n".join(lines)
+
+
+def _resolve_posix(path: str, workdir: str) -> str:
+    if path.startswith("/"):
+        return posixpath.normpath(path)
+    return posixpath.normpath(posixpath.join(workdir or "/", path))
+
+
+def extract_deliverable_contract(
+    instruction: str, workdir: str = "/app"
+) -> DeliverableContract:
+    """Extracts candidate deliverable paths from a task instruction.
+
+    Prioritizes paths appearing in explicit output/write/deliver clauses and
+    paths under `output/` or `submission/`, avoiding input-only reference docs
+    such as `task.md` or `README.md`.
+    """
+    candidates: list[str] = []
+
+    def _add(raw: str) -> None:
+        cleaned = raw.strip().rstrip(".,;:")
+        base = posixpath.basename(cleaned).lower()
+        if base in ("task.md", "readme.md", "instructions.md"):
+            return
+        resolved = _resolve_posix(cleaned, workdir)
+        if resolved not in candidates:
+            candidates.append(resolved)
+
+    # Pass 1: paths inside explicit write/deliver/save/submit clauses.
+    for clause in _TARGET_CONTEXT_RE.findall(instruction or ""):
+        for match in _PATH_TOKEN_RE.findall(clause):
+            _add(match)
+
+    # Pass 2: explicit output/ or submission/ relative or absolute targets.
+    for match in _PATH_TOKEN_RE.findall(instruction or ""):
+        low = match.lower()
+        if (
+            "/output/" in low
+            or low.startswith("output/")
+            or "/submission/" in low
+            or low.startswith("submission/")
+            or low.endswith("submission.zip")
+            or low.endswith("model.ifc")
+            or low.endswith("solution.py")
+        ):
+            _add(match)
+
+    # Check if instruction explicitly names a project subdir (e.g. `/filesystem/<proj>`),
+    # and resolve bare `output/submission.zip` relative to that project dir too.
+    proj_dir_match = re.search(
+        r"working in\s+`?(/[A-Za-z0-9._/@+-]+)`?", instruction or "", re.I
+    )
+    if proj_dir_match:
+        proj_dir = proj_dir_match.group(1).rstrip("/")
+        normalized: list[str] = []
+        for p in candidates:
+            # If a relative path like `output/submission.zip` resolved against `/app`
+            # while the prompt says "working in /filesystem/foo", rewrite to proj_dir.
+            rel_marker = posixpath.join(workdir or "/app", "output/")
+            if p.startswith(rel_marker) and proj_dir != (workdir or "/app"):
+                alt = posixpath.normpath(
+                    posixpath.join(proj_dir, p[len((workdir or "/app").rstrip("/")) + 1 :])
+                )
+                if alt not in normalized:
+                    normalized.append(alt)
+            elif p not in normalized:
+                normalized.append(p)
+        candidates = normalized
+
+    exts = tuple(
+        sorted({posixpath.splitext(p)[1].lower() for p in candidates if "." in posixpath.basename(p)})
+    )
+    return DeliverableContract(
+        workdir=workdir or "/app",
+        required_files=tuple(candidates),
+        expected_extensions=exts,
+    )
+
+
+@dataclasses.dataclass
+class ArtifactFinding:
+    """Single deterministic audit finding for one file."""
+
+    path: str
+    ok: bool
+    size: int = 0
+    errors: list[str] = dataclasses.field(default_factory=list)
+    warnings: list[str] = dataclasses.field(default_factory=list)
+    details: dict[str, Any] = dataclasses.field(default_factory=dict)
+
+
+@dataclasses.dataclass
+class AuditReport:
+    """Aggregate result of deterministic pre-finish deliverable verification."""
+
+    passed: bool
+    findings: list[ArtifactFinding]
+
+    def summary(self) -> str:
+        status = "PASS" if self.passed else "FAIL"
+        lines = [f"Deterministic Pre-Finish Audit: {status}"]
+        for f in self.findings:
+            mark = "OK" if f.ok else "ERR"
+            lines.append(f"  [{mark}] {f.path} ({f.size} bytes)")
+            for err in f.errors:
+                lines.append(f"       ERROR: {err}")
+            for warn in f.warnings:
+                lines.append(f"       WARN: {warn}")
+        return "\n".join(lines)
+
+
+def _check_xlsx(path: pathlib.Path, finding: ArtifactFinding) -> None:
+    try:
+        import openpyxl  # type: ignore
+    except ImportError:
+        # Fallback: verify valid zip with xl/workbook.xml
+        if not zipfile.is_zipfile(path):
+            finding.errors.append("xlsx is not a valid ZIP/OOXML container")
+            return
+        with zipfile.ZipFile(path) as zf:
+            names = set(zf.namelist())
+            if "xl/workbook.xml" not in names:
+                finding.errors.append("xlsx missing xl/workbook.xml")
+            finding.details["zip_members"] = len(names)
+        return
+
+    wb = openpyxl.load_workbook(path, data_only=True)
+    wb_f = openpyxl.load_workbook(path, data_only=False)
+    finding.details["sheets"] = list(wb.sheetnames)
+    if not wb.sheetnames:
+        finding.errors.append("xlsx has zero worksheets")
+        return
+    formula_errs: list[str] = []
+    uncached_formulas: list[str] = []
+    placeholders: list[str] = []
+    non_empty = 0
+    for sname in wb.sheetnames:
+        ws = wb[sname]
+        ws_f = wb_f[sname]
+        for r_idx, row in enumerate(ws.iter_rows(values_only=False), start=1):
+            for c_idx, cell in enumerate(row, start=1):
+                val = cell.value
+                raw_val = ws_f.cell(r_idx, c_idx).value
+                if val is not None and val != "":
+                    non_empty += 1
+                elif isinstance(raw_val, str) and raw_val.startswith("="):
+                    uncached_formulas.append(f"{sname}!{cell.coordinate}")
+                if isinstance(val, str):
+                    sv = val.strip()
+                    if sv in EXCEL_ERROR_TOKENS:
+                        formula_errs.append(f"{sname}!{cell.coordinate}={sv}")
+                    elif PLACEHOLDER_CELL_RE.match(sv):
+                        placeholders.append(f"{sname}!{cell.coordinate}={sv}")
+    finding.details["non_empty_cells"] = non_empty
+    if non_empty == 0:
+        finding.errors.append("xlsx contains zero non-empty cells")
+    if uncached_formulas:
+        sample = ", ".join(uncached_formulas[:8])
+        finding.errors.append(
+            f"xlsx has {len(uncached_formulas)} uncached formula cell(s) reading None under data_only=True ({sample}); "
+            "write computed values or recalculate via LibreOffice"
+        )
+    if formula_errs:
+        sample = ", ".join(formula_errs[:10])
+        finding.errors.append(
+            f"xlsx contains {len(formula_errs)} Excel formula error(s): {sample}"
+        )
+    if placeholders:
+        sample = ", ".join(placeholders[:8])
+        finding.errors.append(
+            f"xlsx contains {len(placeholders)} unresolved placeholder(s): {sample}"
+        )
+
+
+def _check_docx(path: pathlib.Path, finding: ArtifactFinding) -> None:
+    if not zipfile.is_zipfile(path):
+        finding.errors.append("docx is not a valid ZIP/OOXML archive")
+        return
+    try:
+        import docx  # type: ignore
+
+        doc = docx.Document(str(path))
+        paras = [p.text.strip() for p in doc.paragraphs if p.text.strip()]
+        finding.details["paragraphs"] = len(paras)
+        finding.details["tables"] = len(doc.tables)
+        if not paras and not doc.tables:
+            finding.errors.append("docx has no non-empty paragraphs or tables")
+    except ImportError:
+        with zipfile.ZipFile(path) as zf:
+            if "word/document.xml" not in zf.namelist():
+                finding.errors.append("docx missing word/document.xml")
+    except Exception as exc:
+        finding.errors.append(f"docx failed to parse: {exc}")
+
+
+def _check_pdf(path: pathlib.Path, finding: ArtifactFinding) -> None:
+    raw = path.read_bytes()
+    if not raw.startswith(b"%PDF-"):
+        finding.errors.append("pdf missing %PDF- header")
+        return
+    try:
+        import fitz  # type: ignore
+
+        doc = fitz.open(str(path))
+        pages = len(doc)
+        text_len = sum(len(page.get_text("text").strip()) for page in doc)
+        doc.close()
+        finding.details["pages"] = pages
+        finding.details["text_chars"] = text_len
+        if pages == 0:
+            finding.errors.append("pdf has 0 pages")
+    except ImportError:
+        finding.warnings.append("pymupdf unavailable; checked %PDF- header only")
+    except Exception as exc:
+        finding.errors.append(f"pdf failed to open: {exc}")
+
+
+def _check_ifc(path: pathlib.Path, finding: ArtifactFinding) -> None:
+    head = path.read_bytes()[:256].decode("utf-8", errors="replace")
+    if "ISO-10303-21" not in head:
+        finding.errors.append("ifc missing ISO-10303-21 STEP header")
+        return
+    try:
+        import ifcopenshell  # type: ignore
+
+        model = ifcopenshell.open(str(path))
+        finding.details["schema"] = model.schema
+        finding.details["entities"] = len(list(model))
+        if finding.details["entities"] < 5:
+            finding.errors.append("ifc contains fewer than 5 entities")
+        try:
+            import ifcopenshell.validate  # type: ignore
+
+            v_log = ifcopenshell.validate.json_logger()
+            ifcopenshell.validate.validate(model, v_log, express_rules=True)
+            if v_log.statements:
+                sample = [str(s.get("message", s))[:160] for s in v_log.statements[:5]]
+                finding.errors.append(
+                    f"ifc EXPRESS/schema validation failed ({len(v_log.statements)} violations): {'; '.join(sample)}"
+                )
+        except ImportError:
+            pass
+    except ImportError:
+        finding.warnings.append("ifcopenshell unavailable; checked STEP header only")
+    except Exception as exc:
+        finding.errors.append(f"ifc failed to open: {exc}")
+
+
+def _check_dxf(path: pathlib.Path, finding: ArtifactFinding) -> None:
+    try:
+        import ezdxf  # type: ignore
+
+        doc = ezdxf.readfile(str(path))
+        msp_count = len(doc.modelspace())
+        finding.details["dxf_version"] = doc.dxfversion
+        finding.details["modelspace_entities"] = msp_count
+        if msp_count == 0:
+            finding.errors.append("dxf modelspace has 0 entities")
+    except ImportError:
+        txt = path.read_text(encoding="utf-8", errors="replace")
+        if "EOF" not in txt or "SECTION" not in txt:
+            finding.errors.append("dxf missing SECTION/EOF markers")
+    except Exception as exc:
+        finding.errors.append(f"dxf failed to parse: {exc}")
+
+
+def _check_zip(path: pathlib.Path, finding: ArtifactFinding) -> None:
+    try:
+        with zipfile.ZipFile(path, "r") as zf:
+            bad = zf.testzip()
+            if bad is not None:
+                finding.errors.append(f"corrupt zip member: {bad}")
+                return
+            infos = [i for i in zf.infolist() if not i.is_dir()]
+            finding.details["member_count"] = len(infos)
+            finding.details["members"] = [i.filename for i in infos[:30]]
+            if not infos:
+                finding.errors.append("zip archive contains 0 files")
+                return
+            empty_members = [i.filename for i in infos if i.file_size == 0]
+            if empty_members:
+                finding.errors.append(
+                    f"zip contains empty 0-byte member(s): {', '.join(empty_members[:5])}"
+                )
+            # Deep inside-ZIP inspection for common engineering deliverables
+            import io
+            for info in infos:
+                if info.file_size == 0 or info.file_size > 40 * 1024 * 1024:
+                    continue
+                mext = pathlib.Path(info.filename).suffix.lower()
+                if mext == ".xlsx":
+                    try:
+                        import openpyxl  # type: ignore
+                        raw = zf.read(info.filename)
+                        wb = openpyxl.load_workbook(io.BytesIO(raw), data_only=True)
+                        errs = []
+                        non_empty = 0
+                        for sn in wb.sheetnames:
+                            for row in wb[sn].iter_rows(values_only=False):
+                                for cell in row:
+                                    val = cell.value
+                                    if val is not None and val != "":
+                                        non_empty += 1
+                                    if isinstance(val, str) and val.strip() in EXCEL_ERROR_TOKENS:
+                                        errs.append(f"{info.filename}:{sn}!{cell.coordinate}={val.strip()}")
+                        if non_empty == 0:
+                            finding.errors.append(f"zip member {info.filename} has 0 non-empty cells")
+                        if errs:
+                            finding.errors.append(
+                                f"zip member {info.filename} has {len(errs)} Excel formula error(s): {', '.join(errs[:8])}"
+                            )
+                    except ImportError:
+                        pass
+                    except Exception as exc:
+                        finding.errors.append(f"zip member {info.filename} failed xlsx parse: {exc}")
+                elif mext == ".pdf":
+                    head = zf.read(info.filename)[:5]
+                    if head != b"%PDF-":
+                        finding.errors.append(f"zip member {info.filename} missing %PDF- header")
+                elif mext == ".ifc":
+                    head = zf.read(info.filename)[:256].decode("utf-8", errors="replace")
+                    if "ISO-10303-21" not in head:
+                        finding.errors.append(f"zip member {info.filename} missing ISO-10303-21 header")
+                elif mext == ".json":
+                    try:
+                        json.loads(zf.read(info.filename).decode("utf-8"))
+                    except Exception as exc:
+                        finding.errors.append(f"zip member {info.filename} invalid JSON: {exc}")
+                elif mext == ".py":
+                    try:
+                        compile(zf.read(info.filename).decode("utf-8", errors="replace"), info.filename, "exec")
+                    except SyntaxError as exc:
+                        finding.errors.append(f"zip member {info.filename} python syntax error: {exc}")
+    except zipfile.BadZipFile as exc:
+        finding.errors.append(f"invalid zip archive: {exc}")
+
+
+def audit_local_file(path: str | pathlib.Path) -> ArtifactFinding:
+    """Runs deterministic format and integrity checks on a single local file."""
+    p = pathlib.Path(path)
+    finding = ArtifactFinding(path=str(p), ok=False)
+    if p.is_symlink():
+        finding.errors.append("deliverable must be a regular file, not a symlink")
+        return finding
+    if not p.exists():
+        finding.errors.append("file does not exist")
+        return finding
+    if not p.is_file():
+        finding.errors.append("path is not a regular file")
+        return finding
+
+    size = p.stat().st_size
+    finding.size = size
+    if size == 0:
+        finding.errors.append("file is empty (0 bytes)")
+        return finding
+    if size > MAX_DELIVERABLE_BYTES:
+        finding.errors.append(
+            f"file exceeds 95 MiB competition limit ({size} bytes)"
+        )
+        return finding
+
+    ext = p.suffix.lower()
+    if ext == ".zip":
+        _check_zip(p, finding)
+    elif ext == ".xlsx":
+        _check_xlsx(p, finding)
+    elif ext == ".docx":
+        _check_docx(p, finding)
+    elif ext == ".pdf":
+        _check_pdf(p, finding)
+    elif ext == ".ifc":
+        _check_ifc(p, finding)
+    elif ext == ".dxf":
+        _check_dxf(p, finding)
+    elif ext == ".py":
+        try:
+            py_compile.compile(str(p), doraise=True)
+        except py_compile.PyCompileError as exc:
+            finding.errors.append(f"python syntax error: {exc}")
+    elif ext == ".json":
+        try:
+            json.loads(p.read_text(encoding="utf-8"))
+        except Exception as exc:
+            finding.errors.append(f"invalid JSON: {exc}")
+
+    finding.ok = len(finding.errors) == 0
+    return finding
+
+
+def audit_local_deliverables(
+    paths: list[str] | tuple[str, ...],
+) -> AuditReport:
+    """Audits a list of local deliverable file paths."""
+    findings = [audit_local_file(p) for p in paths]
+    passed = all(f.ok for f in findings) if findings else True
+    return AuditReport(passed=passed, findings=findings)
+
+
+def build_container_probe_script(workdir: str) -> str:
+    """Returns a compact bash+python one-shot probe run inside the task container.
+
+    Collects file inventory (paths, sizes, mtimes), highlights task.md / README.md,
+    and checks available engineering solvers without spending any LLM tokens.
+    """
+    py_code = r"""
+import json, os, pathlib, importlib
+
+wd = os.environ.get("PLE_WORKDIR", os.getcwd())
+roots = [wd]
+for extra in ("/filesystem", "/app/files", "/app"):
+    if os.path.isdir(extra) and extra not in roots:
+        roots.append(extra)
+
+files = []
+seen = set()
+for root in roots:
+    for dp, dns, fns in os.walk(root):
+        dns[:] = [d for d in sorted(dns) if d not in (".git", "__pycache__", "node_modules", ".venv")]
+        for fn in sorted(fns):
+            full = os.path.join(dp, fn)
+            if full in seen:
+                continue
+            seen.add(full)
+            try:
+                st = os.stat(full)
+                files.append({"path": full, "size": st.st_size, "mtime": int(st.st_mtime)})
+            except OSError:
+                pass
+        if len(files) >= 300:
+            break
+
+pkgs = ["numpy", "scipy", "sympy", "pandas", "openpyxl", "docx", "ifcopenshell", "ezdxf", "shapely", "trimesh", "fitz", "pdfplumber", "pypdf", "pulp", "ortools", "z3", "matplotlib", "reportlab"]
+avail = []
+for p in pkgs:
+    try:
+        importlib.import_module(p)
+        avail.append(p)
+    except Exception:
+        pass
+
+print(json.dumps({
+    "workdir": wd,
+    "file_count": len(files),
+    "files": files[:180],
+    "python_packages": avail,
+}, ensure_ascii=False))
+""".strip()
+    return f"PLE_WORKDIR={json.dumps(workdir)} python3 -c {json.dumps(py_code)}"
+
+
+def build_container_audit_script(paths: tuple[str, ...] | list[str]) -> str:
+    """Returns a self-contained container-side Python audit command (with deep inside-ZIP & uncached-formula checks)."""
+    py_code = r"""
+import io, json, os, pathlib, py_compile, re, zipfile
+
+paths = json.loads(os.environ["PLE_AUDIT_PATHS"])
+ERR_TOKS = {"#REF!", "#DIV/0!", "#VALUE!", "#NAME?", "#N/A", "#NUM!", "#NULL!"}
+PH_RE = re.compile(r"^\s*(tbd|tba|todo|xxx+|\?\?\+)\s*$", re.I)
+
+def audit_xlsx_bytes(raw_bytes, label, errors):
+    try:
+        import openpyxl
+        wb_v = openpyxl.load_workbook(io.BytesIO(raw_bytes), data_only=True)
+        wb_f = openpyxl.load_workbook(io.BytesIO(raw_bytes), data_only=False)
+        errs, uncached, phs = [], [], []
+        non_empty = 0
+        for sn in wb_v.sheetnames:
+            ws_v, ws_f = wb_v[sn], wb_f[sn]
+            for r_i, row in enumerate(ws_v.iter_rows(values_only=False), start=1):
+                for c_i, c in enumerate(row, start=1):
+                    v = c.value
+                    rv = ws_f.cell(r_i, c_i).value
+                    if v is not None and v != "":
+                        non_empty += 1
+                    elif isinstance(rv, str) and rv.startswith("="):
+                        uncached.append(f"{sn}!{c.coordinate}")
+                    if isinstance(v, str):
+                        sv = v.strip()
+                        if sv in ERR_TOKS:
+                            errs.append(f"{sn}!{c.coordinate}={sv}")
+                        elif PH_RE.match(sv):
+                            phs.append(f"{sn}!{c.coordinate}={sv}")
+        if non_empty == 0:
+            errors.append(f"{label}: 0 non-empty cached cells")
+        if uncached:
+            errors.append(f"{label}: {len(uncached)} uncached formula(s) read None under data_only=True ({', '.join(uncached[:6])}); write values or recalc via LibreOffice")
+        if errs:
+            errors.append(f"{label}: formula errors {', '.join(errs[:8])}")
+        if phs:
+            errors.append(f"{label}: unresolved placeholders {', '.join(phs[:6])}")
+    except ImportError:
+        if not zipfile.is_zipfile(io.BytesIO(raw_bytes)):
+            errors.append(f"{label}: invalid xlsx zip")
+    except Exception as exc:
+        errors.append(f"{label}: xlsx error {exc}")
+
+out = []
+for raw in paths:
+    p = pathlib.Path(raw)
+    item = {"path": raw, "ok": False, "size": 0, "mtime": 0, "errors": [], "warnings": [], "details": {}}
+    if p.is_symlink():
+        item["errors"].append("is symlink")
+    elif not p.exists():
+        item["errors"].append("missing")
+    elif not p.is_file():
+        item["errors"].append("not a regular file")
+    else:
+        st = p.stat()
+        sz = st.st_size
+        item["size"] = sz
+        item["mtime"] = int(st.st_mtime)
+        if sz == 0:
+            item["errors"].append("empty (0 bytes)")
+        elif sz > 95 * 1024 * 1024:
+            item["errors"].append(f"exceeds 95 MiB ({sz} bytes)")
+        else:
+            ext = p.suffix.lower()
+            try:
+                if ext == ".zip":
+                    with zipfile.ZipFile(p, "r") as zf:
+                        bad = zf.testzip()
+                        if bad:
+                            item["errors"].append(f"corrupt zip member: {bad}")
+                        infos = [i for i in zf.infolist() if not i.is_dir()]
+                        item["details"]["members"] = [i.filename for i in infos[:30]]
+                        if not infos:
+                            item["errors"].append("zip has 0 files")
+                        empties = [i.filename for i in infos if i.file_size == 0]
+                        if empties:
+                            item["errors"].append(f"zip has empty 0-byte members: {', '.join(empties[:5])}")
+                        for info in infos:
+                            if info.file_size == 0 or info.file_size > 40 * 1024 * 1024:
+                                continue
+                            mext = pathlib.Path(info.filename).suffix.lower()
+                            if mext == ".xlsx":
+                                audit_xlsx_bytes(zf.read(info.filename), f"zip:{info.filename}", item["errors"])
+                            elif mext == ".pdf":
+                                if zf.read(info.filename)[:5] != b"%PDF-":
+                                    item["errors"].append(f"zip member {info.filename} invalid pdf header")
+                            elif mext == ".ifc":
+                                if "ISO-10303-21" not in zf.read(info.filename)[:256].decode("utf-8", errors="replace"):
+                                    item["errors"].append(f"zip member {info.filename} invalid ifc header")
+                            elif mext == ".json":
+                                json.loads(zf.read(info.filename).decode("utf-8"))
+                            elif mext == ".py":
+                                compile(zf.read(info.filename).decode("utf-8", errors="replace"), info.filename, "exec")
+                elif ext == ".py":
+                    py_compile.compile(str(p), doraise=True)
+                elif ext == ".json":
+                    json.loads(p.read_text(encoding="utf-8"))
+                elif ext == ".ifc":
+                    head = p.read_bytes()[:256].decode("utf-8", errors="replace")
+                    if "ISO-10303-21" not in head:
+                        item["errors"].append("missing ISO-10303-21 header")
+                    else:
+                        try:
+                            import ifcopenshell
+                            m = ifcopenshell.open(str(p))
+                            item["details"]["entities"] = len(list(m))
+                            try:
+                                import ifcopenshell.validate
+                                vlog = ifcopenshell.validate.json_logger()
+                                ifcopenshell.validate.validate(m, vlog, express_rules=True)
+                                if vlog.statements:
+                                    sample = [str(s.get("message", s))[:140] for s in vlog.statements[:5]]
+                                    item["errors"].append(f"ifc EXPRESS violations ({len(vlog.statements)}): {'; '.join(sample)}")
+                            except ImportError:
+                                pass
+                        except ImportError:
+                            pass
+                elif ext == ".dxf":
+                    try:
+                        import ezdxf
+                        d = ezdxf.readfile(str(p))
+                        item["details"]["entities"] = len(d.modelspace())
+                        if item["details"]["entities"] == 0:
+                            item["errors"].append("dxf has 0 modelspace entities")
+                    except ImportError:
+                        pass
+                elif ext == ".xlsx":
+                    audit_xlsx_bytes(p.read_bytes(), p.name, item["errors"])
+                elif ext == ".docx":
+                    if not zipfile.is_zipfile(p):
+                        item["errors"].append("invalid docx zip")
+                elif ext == ".pdf":
+                    if not p.read_bytes()[:5] == b"%PDF-":
+                        item["errors"].append("missing %PDF- header")
+            except Exception as exc:
+                item["errors"].append(f"{type(exc).__name__}: {exc}")
+    item["ok"] = len(item["errors"]) == 0
+    out.append(item)
+print(json.dumps({"passed": all(x["ok"] for x in out), "findings": out}))
+""".strip()
+    return f"PLE_AUDIT_PATHS={json.dumps(json.dumps(list(paths)))} python3 -c {json.dumps(py_code)}"
+
+
+def build_container_diff_script(
+    workdir: str, initial_snapshot: dict[str, tuple[int, int]]
+) -> str:
+    """Returns a container command detecting created/modified deliverable files vs initial snapshot."""
+    py_code = r"""
+import json, os
+
+wd = os.environ.get("PLE_WORKDIR", os.getcwd())
+init = json.loads(os.environ.get("PLE_INIT_SNAP", "{}"))
+roots = [wd]
+for extra in ("/filesystem", "/app/output", "/app/files"):
+    if os.path.isdir(extra) and extra not in roots:
+        roots.append(extra)
+
+changed = []
+seen = set()
+for root in roots:
+    for dp, dns, fns in os.walk(root):
+        dns[:] = [d for d in sorted(dns) if d not in (".git", "__pycache__", "node_modules", ".venv")]
+        for fn in sorted(fns):
+            if fn.startswith("_ple_") or fn.startswith("."):
+                continue
+            full = os.path.join(dp, fn)
+            if full in seen:
+                continue
+            seen.add(full)
+            try:
+                st = os.stat(full)
+                prev = init.get(full)
+                if prev is None or prev[0] != st.st_size or prev[1] != int(st.st_mtime):
+                    changed.append({"path": full, "size": st.st_size, "is_new": prev is None})
+            except OSError:
+                pass
+print(json.dumps({"changed_count": len(changed), "changed": changed[:50]}))
+""".strip()
+    snap_json = json.dumps({k: [v[0], v[1]] for k, v in initial_snapshot.items()})
+    return (
+        f"PLE_WORKDIR={json.dumps(workdir)} "
+        f"PLE_INIT_SNAP={json.dumps(snap_json)} "
+        f"python3 -c {json.dumps(py_code)}"
+    )
+
+
+def build_container_image_script(
+    path: str,
+    page: int | None = None,
+    crop: list[float] | None = None,
+    max_dim: int = 2000,
+) -> str:
+    """Returns a container command rendering/cropping PNG/JPG/PDF to a compact base64 data URL."""
+    py_code = r"""
+import base64, io, json, os, pathlib, subprocess, tempfile
+
+path = pathlib.Path(os.environ["PLE_IMG_PATH"])
+page_num = int(os.environ.get("PLE_IMG_PAGE") or "1")
+crop_raw = os.environ.get("PLE_IMG_CROP") or ""
+max_dim = max(256, min(int(os.environ.get("PLE_IMG_MAXDIM") or "1600"), 2400))
+
+if not path.is_file():
+    print(json.dumps({"ok": False, "error": f"file not found: {path}"}))
+    raise SystemExit(0)
+
+ext = path.suffix.lower()
+total_pages = 1
+img_bytes = None
+mime = "image/png"
+
+try:
+    if ext == ".pdf":
+        try:
+            import fitz
+            doc = fitz.open(str(path))
+            total_pages = len(doc)
+            idx = max(0, min(page_num - 1, total_pages - 1))
+            pg = doc[idx]
+            zoom = 2.0 if not crop_raw else 3.0
+            pix = pg.get_pixmap(matrix=fitz.Matrix(zoom, zoom), alpha=False)
+            img_bytes = pix.tobytes("png")
+            doc.close()
+        except ImportError:
+            with tempfile.TemporaryDirectory() as td:
+                out_prefix = os.path.join(td, "p")
+                subprocess.run(
+                    ["pdftoppm", "-png", "-r", "180", "-f", str(page_num), "-l", str(page_num), str(path), out_prefix],
+                    check=True, capture_output=True
+                )
+                pngs = sorted(pathlib.Path(td).glob("*.png"))
+                if not pngs:
+                    raise RuntimeError("pdftoppm produced no output")
+                img_bytes = pngs[0].read_bytes()
+    else:
+        img_bytes = path.read_bytes()
+
+    width = height = 0
+    try:
+        from PIL import Image
+        im = Image.open(io.BytesIO(img_bytes))
+        if im.mode not in ("RGB", "L"):
+            im = im.convert("RGB")
+        if crop_raw:
+            box = json.loads(crop_raw)
+            if isinstance(box, list) and len(box) == 4:
+                w0, h0 = im.size
+                x0 = max(0, min(w0 - 1, int(float(box[0]) * w0)))
+                y0 = max(0, min(h0 - 1, int(float(box[1]) * h0)))
+                x1 = max(x0 + 1, min(w0, int(float(box[2]) * w0)))
+                y1 = max(y0 + 1, min(h0, int(float(box[3]) * h0)))
+                im = im.crop((x0, y0, x1, y1))
+        if max(im.size) > max_dim:
+            im.thumbnail((max_dim, max_dim))
+        width, height = im.size
+        buf = io.BytesIO()
+        im.save(buf, format="PNG", optimize=True)
+        out_bytes = buf.getvalue()
+        if len(out_bytes) > 1_200_000:
+            buf = io.BytesIO()
+            im.convert("RGB").save(buf, format="JPEG", quality=85)
+            out_bytes = buf.getvalue()
+            mime = "image/jpeg"
+        img_bytes = out_bytes
+    except ImportError:
+        if ext in (".jpg", ".jpeg"):
+            mime = "image/jpeg"
+
+    if len(img_bytes) > 2_500_000:
+        print(json.dumps({"ok": False, "error": f"encoded image too large ({len(img_bytes)} bytes); pass crop or smaller max_dim"}))
+    else:
+        print(json.dumps({
+            "ok": True,
+            "mime": mime,
+            "width": width,
+            "height": height,
+            "page": page_num,
+            "total_pages": total_pages,
+            "bytes": len(img_bytes),
+            "b64": base64.b64encode(img_bytes).decode("ascii"),
+        }))
+except Exception as exc:
+    print(json.dumps({"ok": False, "error": f"{type(exc).__name__}: {exc}"}))
+""".strip()
+    crop_env = json.dumps(crop) if crop else ""
+    return (
+        f"PLE_IMG_PATH={json.dumps(path)} "
+        f"PLE_IMG_PAGE={json.dumps(str(page or 1))} "
+        f"PLE_IMG_CROP={json.dumps(crop_env)} "
+        f"PLE_IMG_MAXDIM={json.dumps(str(max_dim))} "
+        f"python3 -c {json.dumps(py_code)}"
+    )
