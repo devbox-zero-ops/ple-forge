@@ -89,6 +89,7 @@ THOUGHT_SIG_ERROR_RE = re.compile(
     r"thought_signature|extra_content|invalid[^.\n]{0,40}signature",
     re.I,
 )
+GEMINI_DUMMY_THOUGHT_SIGNATURE = "skip_thought_signature_validator"
 
 # Fields handled explicitly when merging streamed OpenAI deltas; any extra field
 # (such as Gemini's `extra_content` thought signature) is preserved verbatim.
@@ -335,19 +336,28 @@ def _is_daily_quota_error(message: str) -> bool:
     return bool(RPD_QUOTA_RE.search(message or ""))
 
 
-def _sanitize_cross_model_messages(messages: list[dict[str, Any]]) -> int:
-    """Strips provider/model-bound thought signatures (`extra_content`, `reasoning_content`)
-    from historical assistant turns when switching models mid-session or recovering from
-    signature-mismatch HTTP 400s. Preserves all text, tool call IDs, names, and arguments.
+def _sanitize_cross_model_messages(
+    messages: list[dict[str, Any]],
+    target_model: str = "",
+) -> int:
+    """Normalizes provider/model-bound thought signatures across model switches or HTTP 400 recovery.
+
+    Strips stale assistant/tool-call extras (such as `extra_content` or `reasoning_content`).
+    When switching to a Gemini 3+/4 model, injects Google's official
+    `skip_thought_signature_validator` sentinel onto historical assistant `tool_calls`
+    so Gemini's OpenAI-compatible endpoint does not reject cross-model tool trajectories
+    with HTTP 400 (`Function call is missing a thought_signature`).
     """
-    cleaned = 0
+    low_target = (target_model or "").lower()
+    needs_gemini_sentinel = "gemini" in low_target and "gemma" not in low_target
+    changed = 0
     for msg in messages:
         if msg.get("role") != "assistant":
             continue
         for key in list(msg.keys()):
             if key not in ("role", "content", "tool_calls"):
                 msg.pop(key, None)
-                cleaned += 1
+                changed += 1
         tcs = msg.get("tool_calls")
         if isinstance(tcs, list):
             for tc in tcs:
@@ -356,14 +366,21 @@ def _sanitize_cross_model_messages(messages: list[dict[str, Any]]) -> int:
                 for k in list(tc.keys()):
                     if k not in _CALL_FIELDS:
                         tc.pop(k, None)
-                        cleaned += 1
+                        changed += 1
                 fn = tc.get("function")
                 if isinstance(fn, dict):
                     for k in list(fn.keys()):
                         if k not in _FUNC_FIELDS:
                             fn.pop(k, None)
-                            cleaned += 1
-    return cleaned
+                            changed += 1
+                if needs_gemini_sentinel:
+                    tc["extra_content"] = {
+                        "google": {
+                            "thought_signature": GEMINI_DUMMY_THOUGHT_SIGNATURE
+                        }
+                    }
+                    changed += 1
+    return changed
 
 
 def build_chat_payload(
@@ -1404,7 +1421,7 @@ class PLEForgeHarness:
             if cand != prev and cand not in self._rpd_exhausted_models:
                 self._model_idx = idx
                 self.active_model_name = cand
-                _sanitize_cross_model_messages(messages)
+                _sanitize_cross_model_messages(messages, target_model=cand)
                 return prev, cand
         return None
 
@@ -1476,10 +1493,12 @@ class PLEForgeHarness:
                     and THOUGHT_SIG_ERROR_RE.search(err_text)
                 ):
                     sig_sanitized = True
-                    n_sig = _sanitize_cross_model_messages(messages)
+                    n_sig = _sanitize_cross_model_messages(
+                        messages, target_model=self.active_model_name
+                    )
                     if n_sig > 0:
                         await session.log(
-                            f"thought-signature 400 recovered: stripped {n_sig} cross-model field(s)"
+                            f"thought-signature 400 recovered: normalized {n_sig} cross-model field(s)"
                         )
                         continue
                     raise
@@ -2050,7 +2069,7 @@ class PLEForgeHarness:
             else ""
         )
         await session.log(
-            f"PLE-Forge v2.10 finished: calls={self.total_calls} "
+            f"PLE-Forge v2.11 finished: calls={self.total_calls} "
             f"cache_hit={cache_pct:.1f}% est_cost_usd=${self.total_cost_usd:.4f}{models_clause}"
         )
         return summary or session.final_message

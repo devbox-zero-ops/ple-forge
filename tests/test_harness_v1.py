@@ -2806,10 +2806,32 @@ def test_v210_rpd_quota_fallback_chain_and_cross_model_sanitization(
         "gemini-4-neon",
         "gemini-3.8-flash",
     ]
-    # Verify cross-model sanitization stripped extra_content before sending to neon & flash
+    # Verify cross-model sanitization stripped assistant-level extra_content and injected
+    # Google's official skip_thought_signature_validator sentinel for Gemini fallback targets
     asst_on_neon = [m for m in llm.calls[2][1] if m.get("role") == "assistant"][0]
     assert "extra_content" not in asst_on_neon
-    assert "extra_content" not in asst_on_neon["tool_calls"][0]
+    assert asst_on_neon["tool_calls"][0]["extra_content"] == {
+        "google": {"thought_signature": harness_v1.GEMINI_DUMMY_THOUGHT_SIGNATURE}
+    }
+    # Verify non-Gemini targets (e.g. Claude / Gemma) receive clean tool_calls with NO extra_content
+    claude_msgs = [
+        {
+            "role": "assistant",
+            "content": None,
+            "extra_content": {"google": {"thought_signature": "sig-h2"}},
+            "tool_calls": [
+                {
+                    "id": "tc_c1",
+                    "type": "function",
+                    "function": {"name": "read_file", "arguments": "{}"},
+                    "extra_content": {"google": {"thought_signature": "sig-h2"}},
+                }
+            ],
+        }
+    ]
+    harness_v1._sanitize_cross_model_messages(claude_msgs, target_model="claude-opus-5-5")
+    assert "extra_content" not in claude_msgs[0]
+    assert "extra_content" not in claude_msgs[0]["tool_calls"][0]
     # Verify usage frames accurately report the active model per call
     assert [u["model"] for u in sim.usage_events] == ["gemini-4-hydrogen", "gemini-3.8-flash"]
     assert any("model fallback (RPD quota): gemini-4-hydrogen -> gemini-4-neon" in lg for lg in sim.logs)
@@ -2856,6 +2878,15 @@ def test_v210_thought_signature_400_recovery(tmp_path: pathlib.Path) -> None:
                     "HTTP 400: Invalid thought_signature in assistant message", status_code=400
                 )
             assert not any("extra_content" in m for m in messages if m.get("role") == "assistant")
+            asst_tcs = [
+                tc
+                for m in messages
+                if m.get("role") == "assistant"
+                for tc in (m.get("tool_calls") or [])
+            ]
+            assert asst_tcs and asst_tcs[0]["extra_content"] == {
+                "google": {"thought_signature": harness_v1.GEMINI_DUMMY_THOUGHT_SIGNATURE}
+            }
             return harness_v1.ModelReply(
                 message={"role": "assistant", "content": "Recovered after signature strip."},
                 finish_reason="stop",
