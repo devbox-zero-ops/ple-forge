@@ -127,6 +127,34 @@ _OPTIONAL_CONTEXT_RE = re.compile(
     re.IGNORECASE,
 )
 
+# Explicit deliverable directory directives, e.g. `Save the files that make up your answer
+# under \`output/\` in this workspace` or `write deliverables into /app/output/`.
+_OUTPUT_DIR_RE = re.compile(
+    r"(?:save|write|place|put|deliver|store|export|output)"
+    r"[^\n.;]{0,100}\b(?:under|into|in|to)\s+[`\"']?"
+    r"((?:/[A-Za-z0-9._/@+-]+|(?:output|submission|deliverables?)(?:/[A-Za-z0-9._/@+-]*)?)/)"
+    r"[`\"']?(?=$|[\s.,;:)])",
+    re.IGNORECASE,
+)
+_INPUT_DIR_SEGMENTS = frozenset({
+    "templates",
+    "template",
+    "starters",
+    "starter",
+    "project",
+    "docs",
+    "reference",
+    "references",
+    "inputs",
+    "input",
+    "tmp",
+    "criteria",
+})
+_NEGATED_DIR_PRE_RE = re.compile(
+    r"\b(?:not|never|do\s+not|don't)\s+(?:under|into|in|to)\s+[`\"']?$",
+    re.IGNORECASE,
+)
+
 _CSV_NONFINITE_RE = re.compile(r"^\s*(?:nan|[+-]?inf(?:inity)?)\s*$", re.I)
 
 _XLSX_TEMPLATE_DIR_RE = re.compile(r"(?:^|[\\/])(?:templates?|starters?|forms?)(?:[\\/]|$)", re.I)
@@ -285,10 +313,11 @@ class DeliverableContract:
     required_files: tuple[str, ...]
     expected_extensions: tuple[str, ...]
     optional_files: tuple[str, ...] = ()
+    required_dirs: tuple[str, ...] = ()
 
     def to_prompt_block(self) -> str:
         """Formats the contract as a compact prompt checklist."""
-        if not self.required_files and not self.optional_files:
+        if not self.required_files and not self.required_dirs and not self.optional_files:
             return (
                 "No single hard-coded file path was auto-extracted; carefully"
                 " verify the exact deliverable path(s), filenames, and formats"
@@ -299,6 +328,10 @@ class DeliverableContract:
             lines.append("Auto-detected candidate deliverable path(s) to verify before finishing:")
             for p in self.required_files:
                 lines.append(f"  - `{p}`")
+        if self.required_dirs:
+            lines.append("Auto-detected candidate deliverable directory/directories to populate and verify before finishing:")
+            for d in self.required_dirs:
+                lines.append(f"  - `{d.rstrip('/')}/`")
         if self.optional_files:
             lines.append("Optional/default side path(s) mentioned (not required to pass pre-finish gate):")
             for p in self.optional_files:
@@ -408,6 +441,39 @@ def extract_deliverable_contract(
         candidates = _rewrite_list(candidates)
         optionals = [p for p in _rewrite_list(optionals) if p not in candidates]
 
+    # Pass 4: explicit deliverable directories (e.g., `Save the files ... under \`output/\``)
+    # when not already covered by a concrete file path inside that directory.
+    req_dirs: list[str] = []
+    instr_text = instruction or ""
+    wd_norm = posixpath.normpath(workdir or "/app").rstrip("/") or "/"
+    proj_dir = proj_dir_match.group(1).rstrip("/") if proj_dir_match else None
+    for m_dir in _OUTPUT_DIR_RE.finditer(instr_text):
+        raw_dir = m_dir.group(1).strip()
+        pre_ctx = instr_text[max(0, m_dir.start(1) - 36) : m_dir.start(1)]
+        if _NEGATED_DIR_PRE_RE.search(pre_ctx):
+            continue
+        segs = [s.lower() for s in raw_dir.strip("/").split("/") if s]
+        if not segs or any(seg in _INPUT_DIR_SEGMENTS for seg in segs):
+            continue
+        if _is_optional_mention(instr_text, raw_dir):
+            continue
+        if raw_dir.startswith("/"):
+            res_dir = posixpath.normpath(raw_dir)
+        else:
+            base_dir = (
+                proj_dir
+                if (proj_dir and raw_dir.lower().startswith(("output/", "submission/", "deliverable")))
+                else (workdir or "/app")
+            )
+            res_dir = posixpath.normpath(posixpath.join(base_dir, raw_dir))
+        if res_dir in ("/", wd_norm):
+            continue
+        dir_prefix = res_dir.rstrip("/") + "/"
+        if any(rf.startswith(dir_prefix) for rf in candidates):
+            continue
+        if res_dir not in req_dirs:
+            req_dirs.append(res_dir)
+
     exts = tuple(
         sorted({posixpath.splitext(p)[1].lower() for p in candidates if "." in posixpath.basename(p)})
     )
@@ -416,6 +482,7 @@ def extract_deliverable_contract(
         required_files=tuple(candidates),
         expected_extensions=exts,
         optional_files=tuple(optionals),
+        required_dirs=tuple(req_dirs),
     )
 
 
@@ -655,9 +722,27 @@ def _match_xlsx_template(
     return None
 
 
-_EXCEL_CELL_REF_RE = re.compile(r"(?<![A-Za-z0-9_.!])\$?([A-Z]{1,3})\$?([1-9]\d*)(?![A-Za-z0-9_(])")
-_EXCEL_RANGE_RE = re.compile(r"^\$?([A-Z]{1,3})\$?([1-9]\d*):\$?([A-Z]{1,3})\$?([1-9]\d*)$")
+_EXCEL_SHEET_PREFIX_EXPR = r"(?:(?:'((?:[^']|'')+)'|([A-Za-z0-9_.]+))!)?"
+_EXCEL_CELL_REF_RE = re.compile(
+    r"(?<![A-Za-z0-9_.!'])"
+    + _EXCEL_SHEET_PREFIX_EXPR
+    + r"\$?([A-Za-z]{1,3})\$?([1-9]\d*)(?![A-Za-z0-9_(])"
+)
+_EXCEL_RANGE_RE = re.compile(
+    r"^(?:(?:'((?:[^']|'')+)'|([A-Za-z0-9_. -]+))!)?\$?([A-Za-z]{1,3})\$?([1-9]\d*):\$?([A-Za-z]{1,3})\$?([1-9]\d*)$"
+)
+_EXCEL_SINGLE_CELL_ARG_RE = re.compile(
+    r"^(?:(?:'((?:[^']|'')+)'|([A-Za-z0-9_. -]+))!)?\$?([A-Za-z]{1,3})\$?([1-9]\d*)$"
+)
 _EXCEL_AGG_RE = re.compile(r"^=\s*(SUM|AVERAGE|AVG|MIN|MAX|COUNT)\s*\(([^()]+)\)\s*$", re.I)
+
+
+def _norm_sheet_ref(quoted: str | None, plain: str | None, current_sheet: str) -> str:
+    if quoted is not None:
+        return quoted.replace("''", "'").strip().lower()
+    if plain is not None:
+        return plain.strip().lower()
+    return current_sheet.lower()
 
 
 def _col_letters_to_idx(col: str) -> int:
@@ -713,14 +798,24 @@ def _eval_simple_excel_formula(
     formula: str,
     cell_values: dict[str, float],
     uncached_or_err_coords: set[str],
+    *,
+    workbook_values: dict[str, dict[str, float]] | None = None,
+    workbook_bad: dict[str, set[str]] | None = None,
+    current_sheet: str = "",
 ) -> float | None:
-    """Safely recomputes common single-sheet Excel formulas (`SUM/AVERAGE/MIN/MAX/COUNT` & basic arithmetic) without eval().
+    """Safely recomputes common single-sheet and cross-sheet Excel formulas (`SUM/AVERAGE/MIN/MAX/COUNT` & basic arithmetic) without eval().
 
-    Returns None for cross-sheet references, complex Excel functions, or missing/uncached inputs so there are zero false positives.
+    Returns None for unsupported Excel functions, unknown sheets, or missing/uncached inputs so there are zero false positives.
     """
     f = (formula or "").strip()
-    if not f.startswith("=") or len(f) > 240 or "!" in f:
+    if not f.startswith("=") or len(f) > 240:
         return None
+    cur_k = current_sheet.lower()
+    wb_vals = workbook_values if workbook_values is not None else {cur_k: cell_values}
+    wb_bad = workbook_bad if workbook_bad is not None else {cur_k: uncached_or_err_coords}
+    if "!" in f and workbook_values is None:
+        return None
+
     m_agg = _EXCEL_AGG_RE.match(f)
     if m_agg:
         fn = m_agg.group(1).upper()
@@ -729,12 +824,17 @@ def _eval_simple_excel_formula(
         for arg in args:
             if not arg:
                 return None
-            m_rng = _EXCEL_RANGE_RE.match(arg.upper())
+            m_rng = _EXCEL_RANGE_RE.match(arg)
             if m_rng:
-                c1 = _col_letters_to_idx(m_rng.group(1))
-                r1 = int(m_rng.group(2))
-                c2 = _col_letters_to_idx(m_rng.group(3))
-                r2 = int(m_rng.group(4))
+                sh_k = _norm_sheet_ref(m_rng.group(1), m_rng.group(2), cur_k)
+                if sh_k not in wb_vals:
+                    return None
+                s_vals = wb_vals[sh_k]
+                s_bad = wb_bad.get(sh_k, set())
+                c1 = _col_letters_to_idx(m_rng.group(3))
+                r1 = int(m_rng.group(4))
+                c2 = _col_letters_to_idx(m_rng.group(5))
+                r2 = int(m_rng.group(6))
                 c_lo, c_hi = min(c1, c2), max(c1, c2)
                 r_lo, r_hi = min(r1, r2), max(r1, r2)
                 if (c_hi - c_lo + 1) * (r_hi - r_lo + 1) > 10_000:
@@ -742,18 +842,21 @@ def _eval_simple_excel_formula(
                 for rr in range(r_lo, r_hi + 1):
                     for cc in range(c_lo, c_hi + 1):
                         coord = f"{_idx_to_col_letters(cc)}{rr}"
-                        if coord in uncached_or_err_coords:
+                        if coord in s_bad:
                             return None
-                        if coord in cell_values:
-                            vals.append(cell_values[coord])
+                        if coord in s_vals:
+                            vals.append(s_vals[coord])
             else:
-                m_cell = re.match(r"^\$?([A-Z]{1,3})\$?([1-9]\d*)$", arg.upper())
+                m_cell = _EXCEL_SINGLE_CELL_ARG_RE.match(arg)
                 if m_cell:
-                    coord = f"{m_cell.group(1)}{m_cell.group(2)}"
-                    if coord in uncached_or_err_coords:
+                    sh_k = _norm_sheet_ref(m_cell.group(1), m_cell.group(2), cur_k)
+                    if sh_k not in wb_vals:
                         return None
-                    if coord in cell_values:
-                        vals.append(cell_values[coord])
+                    coord = f"{m_cell.group(3).upper()}{m_cell.group(4)}"
+                    if coord in wb_bad.get(sh_k, set()):
+                        return None
+                    if coord in wb_vals[sh_k]:
+                        vals.append(wb_vals[sh_k][coord])
                 else:
                     try:
                         fv = float(arg)
@@ -783,17 +886,21 @@ def _eval_simple_excel_formula(
 
     def _sub_ref(match: re.Match[str]) -> str:
         nonlocal missing
-        coord = f"{match.group(1).upper()}{match.group(2)}"
-        if coord in uncached_or_err_coords or coord not in cell_values:
+        sh_k = _norm_sheet_ref(match.group(1), match.group(2), cur_k)
+        coord = f"{match.group(3).upper()}{match.group(4)}"
+        if sh_k not in wb_vals:
             missing = True
             return "0"
-        return repr(cell_values[coord])
+        if coord in wb_bad.get(sh_k, set()) or coord not in wb_vals[sh_k]:
+            missing = True
+            return "0"
+        return repr(wb_vals[sh_k][coord])
 
-    subbed = _EXCEL_CELL_REF_RE.sub(_sub_ref, expr.upper())
+    subbed = _EXCEL_CELL_REF_RE.sub(_sub_ref, expr)
     if missing:
         return None
     subbed = subbed.replace("^", "**")
-    if not re.match(r"^[0-9.\s+\-*/()E]+$", subbed):
+    if not re.match(r"^[0-9.\s+\-*/()Ee]+$", subbed):
         return None
     try:
         tree = ast.parse(subbed, mode="eval")
@@ -801,6 +908,43 @@ def _eval_simple_excel_formula(
         return res if math.isfinite(res) else None
     except Exception:
         return None
+
+
+def _locate_xlsx_table_header(
+    rows_vals: list[list[Any]],
+) -> tuple[list[Any], list[list[Any]]]:
+    """Finds the true table header row (even below multi-row title/legend blocks) and trims trailing summary footers."""
+    best_idx = 0
+    best_str_cnt = -1
+    scan_lim = min(30, max(0, len(rows_vals) - 5))
+    for ri in range(scan_lim):
+        row = rows_vals[ri]
+        str_cnt = sum(1 for v in row if isinstance(v, str) and v.strip())
+        num_cnt = sum(
+            1 for v in row if isinstance(v, (int, float)) and not isinstance(v, bool)
+        )
+        if str_cnt >= 2 and str_cnt >= num_cnt and str_cnt > best_str_cnt:
+            best_str_cnt = str_cnt
+            best_idx = ri
+    hdr_row = rows_vals[best_idx]
+    raw_data = rows_vals[best_idx + 1 :]
+    if best_str_cnt >= 4:
+        min_row_cells = max(2, best_str_cnt // 3)
+        trimmed: list[list[Any]] = []
+        for r in raw_data:
+            non_blank = sum(1 for v in r if v is not None and str(v).strip() != "")
+            first_s = str(r[0]).strip().lower() if r and isinstance(r[0], str) else ""
+            if non_blank < min_row_cells or (
+                trimmed
+                and non_blank <= 3
+                and re.match(r"^(?:totals?|summary|notes?|subtotal)\b", first_s)
+            ):
+                if trimmed:
+                    break
+                continue
+            trimmed.append(r)
+        return hdr_row, trimmed
+    return hdr_row, raw_data
 
 
 def _find_uniform_constant_columns(
@@ -1001,6 +1145,9 @@ def _audit_xlsx_bytes(
     sheet_hdr_str_counts: dict[str, int] = {}
     sheet_top_tokens: dict[str, set[str]] = {}
     uniform_findings: list[dict[str, Any]] = []
+    wb_num_vals: dict[str, dict[str, float]] = {}
+    wb_bad_coords: dict[str, set[str]] = {}
+    wb_formula_cells: dict[str, list[tuple[str, str, Any]]] = {}
 
     for sname in sheetnames:
         ws = wb[sname]
@@ -1055,31 +1202,13 @@ def _audit_xlsx_bytes(
             else 0
         )
         sheet_top_tokens[sname] = top_toks
-
-        # General-purpose cached-formula consistency audit (detects stale cached values after input edits)
-        for coord_u, f_str, cached_v in sheet_formula_cells:
-            if not (isinstance(cached_v, (int, float)) and not isinstance(cached_v, bool) and math.isfinite(float(cached_v))):
-                continue
-            expected_v = _eval_simple_excel_formula(f_str, sheet_num_vals, sheet_bad_coords)
-            if expected_v is None:
-                continue
-            cv = float(cached_v)
-            tol = max(1e-3, 1e-3 * abs(expected_v))
-            if abs(cv - expected_v) > tol:
-                stale_formulas.append(
-                    f"{sname}!{coord_u}: '{f_str}' recomputes to {expected_v:.6g} != cached {cv:.6g}"
-                )
+        wb_num_vals[sname.lower()] = sheet_num_vals
+        wb_bad_coords[sname.lower()] = sheet_bad_coords
+        wb_formula_cells[sname] = sheet_formula_cells
 
         # General-purpose uniform-constant numeric column audit across multi-row tables
         if len(rows_vals) >= 6:
-            hdr_idx = 0
-            for ri in range(min(5, len(rows_vals))):
-                str_cnt = sum(1 for v in rows_vals[ri] if isinstance(v, str) and v.strip())
-                if str_cnt >= 2:
-                    hdr_idx = ri
-                    break
-            hdr_row = rows_vals[hdr_idx]
-            data_rows = rows_vals[hdr_idx + 1 :]
+            hdr_row, data_rows = _locate_xlsx_table_header(rows_vals)
             uniform_cols = _find_uniform_constant_columns(hdr_row, data_rows)
             if uniform_cols:
                 cols_desc = ", ".join(f"{c}={v:g}" for c, v, _ in uniform_cols[:6])
@@ -1094,6 +1223,31 @@ def _audit_xlsx_bytes(
                         "rows": len(data_rows),
                         "columns": [{"col": c, "value": v, "count": n} for c, v, n in uniform_cols[:6]],
                     }
+                )
+
+    # Pass 2: General-purpose single-sheet & cross-sheet cached-formula consistency audit
+    for sname in sheetnames:
+        sk = sname.lower()
+        s_num = wb_num_vals.get(sk, {})
+        s_bad = wb_bad_coords.get(sk, set())
+        for coord_u, f_str, cached_v in wb_formula_cells.get(sname, ()):
+            if not (isinstance(cached_v, (int, float)) and not isinstance(cached_v, bool) and math.isfinite(float(cached_v))):
+                continue
+            expected_v = _eval_simple_excel_formula(
+                f_str,
+                s_num,
+                s_bad,
+                workbook_values=wb_num_vals,
+                workbook_bad=wb_bad_coords,
+                current_sheet=sk,
+            )
+            if expected_v is None:
+                continue
+            cv = float(cached_v)
+            tol = max(1e-3, 1e-3 * abs(expected_v))
+            if abs(cv - expected_v) > tol:
+                stale_formulas.append(
+                    f"{sname}!{coord_u}: '{f_str}' recomputes to {expected_v:.6g} != cached {cv:.6g}"
                 )
 
     # General-purpose header-only (0-data-row) worksheet audit for multi-sheet deliverables
@@ -1213,14 +1367,13 @@ def _check_xlsx(
 
 
 def _audit_docx_bytes(raw_bytes: bytes, label: str, errors: list[str], details: dict[str, Any] | None = None) -> None:
-    import io
-
     if not zipfile.is_zipfile(io.BytesIO(raw_bytes)):
         errors.append(f"{label}: not a valid ZIP/OOXML archive")
         return
     try:
         with zipfile.ZipFile(io.BytesIO(raw_bytes), "r") as dzf:
-            if "word/document.xml" not in dzf.namelist():
+            names = dzf.namelist()
+            if "word/document.xml" not in names:
                 errors.append(f"{label}: missing word/document.xml")
                 return
             root = ET.fromstring(dzf.read("word/document.xml"))
@@ -1237,6 +1390,22 @@ def _audit_docx_bytes(raw_bytes: bytes, label: str, errors: list[str], details: 
                         m_in = INLINE_TEMPLATE_PLACEHOLDER_RE.search(txt)
                         if m_in:
                             placeholders.append(m_in.group(0))
+            for hf_name in names:
+                if re.match(r"^word/(?:header|footer)\d*\.xml$", hf_name):
+                    try:
+                        hf_root = ET.fromstring(dzf.read(hf_name))
+                        for p_el in hf_root.iter(f"{w_ns}p"):
+                            txt = "".join(t.text or "" for t in p_el.iter(f"{w_ns}t")).strip()
+                            if not txt:
+                                continue
+                            if PLACEHOLDER_CELL_RE.match(txt):
+                                placeholders.append(f"{posixpath.basename(hf_name)}:{txt}")
+                            else:
+                                m_in = INLINE_TEMPLATE_PLACEHOLDER_RE.search(txt)
+                                if m_in:
+                                    placeholders.append(f"{posixpath.basename(hf_name)}:{m_in.group(0)}")
+                    except Exception:
+                        pass
             tables = list(root.iter(f"{w_ns}tbl"))
             if details is not None:
                 details["paragraphs"] = len(paras)
@@ -1255,26 +1424,152 @@ def _check_docx(path: pathlib.Path, finding: ArtifactFinding) -> None:
     _audit_docx_bytes(path.read_bytes(), path.name, finding.errors, finding.details)
 
 
-def _check_pdf(path: pathlib.Path, finding: ArtifactFinding) -> None:
-    raw = path.read_bytes()
-    if not raw.startswith(b"%PDF-"):
-        finding.errors.append("pdf missing %PDF- header")
+def _audit_pdf_bytes(
+    raw_bytes: bytes,
+    label: str,
+    errors: list[str],
+    warnings: list[str] | None = None,
+    details: dict[str, Any] | None = None,
+) -> None:
+    """General-purpose PDF integrity check (header + PyMuPDF/pypdf page count) for standalone and inside-ZIP PDFs."""
+    if not raw_bytes.startswith(b"%PDF-"):
+        errors.append(f"{label}: pdf missing %PDF- header")
         return
+    fitz_mod = None
+    pypdf_mod = None
     try:
-        import fitz  # type: ignore
-
-        doc = fitz.open(str(path))
-        pages = len(doc)
-        text_len = sum(len(page.get_text("text").strip()) for page in doc)
-        doc.close()
-        finding.details["pages"] = pages
-        finding.details["text_chars"] = text_len
-        if pages == 0:
-            finding.errors.append("pdf has 0 pages")
+        import pymupdf as fitz_mod  # type: ignore
     except ImportError:
-        finding.warnings.append("pymupdf unavailable; checked %PDF- header only")
+        try:
+            import fitz as fitz_mod  # type: ignore
+        except ImportError:
+            try:
+                import pypdf as pypdf_mod  # type: ignore
+            except ImportError:
+                pass
+    if fitz_mod is not None:
+        try:
+            doc = fitz_mod.open(stream=raw_bytes, filetype="pdf")
+            pages = len(doc)
+            text_len = sum(len(page.get_text("text").strip()) for page in doc)
+            doc.close()
+            if details is not None:
+                details["pages"] = pages
+                details["text_chars"] = text_len
+            if pages == 0:
+                errors.append(f"{label}: pdf has 0 pages")
+        except Exception as exc:
+            errors.append(f"{label}: pdf failed to open: {exc}")
+    elif pypdf_mod is not None:
+        try:
+            reader = pypdf_mod.PdfReader(io.BytesIO(raw_bytes))
+            pages = len(reader.pages)
+            if details is not None:
+                details["pages"] = pages
+            if pages == 0:
+                errors.append(f"{label}: pdf has 0 pages")
+        except Exception as exc:
+            errors.append(f"{label}: pdf failed to open: {exc}")
+    elif warnings is not None:
+        warnings.append(f"{label}: pymupdf/pypdf unavailable; checked %PDF- header only")
+
+
+def _check_pdf(path: pathlib.Path, finding: ArtifactFinding) -> None:
+    _audit_pdf_bytes(path.read_bytes(), path.name, finding.errors, finding.warnings, finding.details)
+
+
+def _reject_json_nonfinite(tok: str) -> Any:
+    raise ValueError(f"non-RFC-8259 JSON constant: {tok}")
+
+
+def _audit_json_bytes(
+    raw_bytes: bytes,
+    label: str,
+    errors: list[str],
+    details: dict[str, Any] | None = None,
+) -> None:
+    """Strict RFC-8259 JSON audit (rejects syntax errors, NaN/Infinity, empty root, and unresolved placeholder strings)."""
+    try:
+        obj = json.loads(
+            raw_bytes.decode("utf-8-sig"),
+            parse_constant=_reject_json_nonfinite,
+        )
     except Exception as exc:
-        finding.errors.append(f"pdf failed to open: {exc}")
+        errors.append(f"{label}: invalid JSON: {exc}")
+        return
+    if obj is None or (isinstance(obj, (dict, list, str)) and len(obj) == 0):
+        errors.append(f"{label}: JSON root is empty")
+        return
+    phs: list[str] = []
+    visited = 0
+
+    def _walk(val: Any, depth: int = 0) -> None:
+        nonlocal visited
+        if depth > 12 or visited > 20_000 or len(phs) >= 8:
+            return
+        visited += 1
+        if isinstance(val, str):
+            sv = val.strip()
+            if sv:
+                if PLACEHOLDER_CELL_RE.match(sv):
+                    phs.append(sv[:40])
+                else:
+                    m_in = INLINE_TEMPLATE_PLACEHOLDER_RE.search(sv)
+                    if m_in:
+                        phs.append(m_in.group(0)[:40])
+        elif isinstance(val, dict):
+            for v in val.values():
+                _walk(v, depth + 1)
+        elif isinstance(val, list):
+            for v in val:
+                _walk(v, depth + 1)
+
+    _walk(obj)
+    if details is not None:
+        details["json_type"] = type(obj).__name__
+        if isinstance(obj, (dict, list)):
+            details["json_items"] = len(obj)
+    if phs:
+        errors.append(
+            f"{label}: JSON contains {len(phs)} unresolved placeholder(s): {', '.join(phs[:6])}"
+        )
+
+
+_FENCED_JSON_BLOCK_RE = re.compile(r"```json[ \t]*\r?\n(.*?)```", re.S | re.I)
+_FENCED_ANY_BLOCK_RE = re.compile(r"```.*?```", re.S)
+
+
+def _audit_markdown_bytes(
+    raw_bytes: bytes,
+    label: str,
+    errors: list[str],
+    details: dict[str, Any] | None = None,
+) -> None:
+    """General-purpose Markdown deliverable audit (non-empty, strict fenced ```json blocks, no template placeholders)."""
+    txt = raw_bytes.decode("utf-8-sig", errors="replace")
+    if not txt.strip():
+        errors.append(f"{label}: markdown file is empty/whitespace-only")
+        return
+    json_blocks = _FENCED_JSON_BLOCK_RE.findall(txt)
+    if details is not None:
+        details["chars"] = len(txt)
+        if json_blocks:
+            details["fenced_json_blocks"] = len(json_blocks)
+    for bi, blk in enumerate(json_blocks, start=1):
+        try:
+            json.loads(blk, parse_constant=_reject_json_nonfinite)
+        except Exception as exc:
+            errors.append(f"{label}: invalid fenced ```json block #{bi}: {exc}")
+    prose = _FENCED_ANY_BLOCK_RE.sub("", txt)
+    phs: list[str] = []
+    for m_in in INLINE_TEMPLATE_PLACEHOLDER_RE.finditer(prose):
+        phs.append(m_in.group(0))
+        if len(phs) >= 8:
+            break
+    if phs:
+        errors.append(
+            f"{label}: markdown contains {len(phs)} unresolved template placeholder(s): {', '.join(phs[:6])}"
+        )
 
 
 def _audit_csv_bytes(
@@ -1350,26 +1645,47 @@ def _check_csv(path: pathlib.Path, finding: ArtifactFinding) -> None:
 def _format_ifc_validation_statements(
     statements: list[Any], max_rules: int = 6, max_chars: int = 300
 ) -> list[str]:
-    """Formats & deduplicates `ifcopenshell.validate` messages, stripping ASCII carets and preserving the rule/reason."""
+    """Formats & deduplicates `ifcopenshell.validate` messages, preserving offending instance/attribute/value even when giant EXPRESS SELECT unions appear."""
     grouped: dict[str, list[Any]] = {}
     for stmt in statements:
         raw = str(stmt.get("message", stmt)) if isinstance(stmt, dict) else str(stmt)
+        inst = ""
+        attr_name = ""
+        if isinstance(stmt, dict):
+            inst_obj = stmt.get("instance")
+            if inst_obj is not None:
+                inst = str(inst_obj).strip()[:100]
+            attr_name = str(stmt.get("attribute") or "").strip()
         lines = [
             ln.strip()
             for ln in raw.splitlines()
             if ln.strip() and not (set(ln.strip()) <= {"^", "~", "-"})
         ]
-        inst = ""
         rest: list[str] = []
+        prev_on_inst = False
         for ln in lines:
             if ln == "On instance:":
+                prev_on_inst = True
                 continue
-            if ln.startswith("#") and not inst:
+            if prev_on_inst:
+                prev_on_inst = False
+                if ln.startswith("#"):
+                    if not inst:
+                        inst = ln[:100]
+                    continue
+            if ln.startswith("#") and inst and (ln == inst or ln.startswith(inst)):
+                continue
+            if ln.startswith("#") and not inst and (not rest or rest[-1] != "Value:"):
                 inst = ln[:100]
+                continue
+            if len(ln) > 160 and ln.startswith("<attribute "):
+                m_a = re.match(r"^<attribute\s+([A-Za-z0-9_?]+)", ln)
+                aname = m_a.group(1) if m_a else (attr_name or "value")
+                rest.append(f"<attribute {aname}: <select ...>>")
             else:
                 rest.append(ln)
         reason = " | ".join(rest) if rest else raw.strip()
-        key = re.sub(r"#\d+", "#N", re.sub(r"'[^']*'", "'...'", reason))[:120]
+        key = re.sub(r"#\d+", "#N", re.sub(r"'[^']*'", "'...'", reason))[:140]
         summary = f"{inst} -> {reason}" if inst else reason
         if key not in grouped:
             grouped[key] = [1, summary[:max_chars]]
@@ -2359,9 +2675,7 @@ def _check_zip(
                         for w in sub_f.warnings:
                             finding.warnings.append(f"zip member {info.filename}: {w}")
                 elif mext == ".pdf":
-                    head = zf.read(info.filename)[:5]
-                    if head != b"%PDF-":
-                        finding.errors.append(f"zip member {info.filename} missing %PDF- header")
+                    _audit_pdf_bytes(zf.read(info.filename), f"zip member {info.filename}", finding.errors, finding.warnings)
                 elif mext == ".ifc":
                     raw_ifc = zf.read(info.filename)
                     with tempfile.TemporaryDirectory(prefix="ple_zip_ifc_") as td:
@@ -2378,10 +2692,9 @@ def _check_zip(
                 elif mext == ".csv":
                     _audit_csv_bytes(zf.read(info.filename), f"zip member {info.filename}", finding.errors, finding.warnings)
                 elif mext == ".json":
-                    try:
-                        json.loads(zf.read(info.filename).decode("utf-8"))
-                    except Exception as exc:
-                        finding.errors.append(f"zip member {info.filename} invalid JSON: {exc}")
+                    _audit_json_bytes(zf.read(info.filename), f"zip member {info.filename}", finding.errors)
+                elif mext == ".md":
+                    _audit_markdown_bytes(zf.read(info.filename), f"zip member {info.filename}", finding.errors)
                 elif mext == ".py":
                     try:
                         compile(zf.read(info.filename).decode("utf-8", errors="replace"), info.filename, "exec")
@@ -2511,10 +2824,9 @@ def audit_local_file(
     elif ext == ".py":
         _check_py_deliverable(p, finding)
     elif ext == ".json":
-        try:
-            json.loads(p.read_text(encoding="utf-8"))
-        except Exception as exc:
-            finding.errors.append(f"invalid JSON: {exc}")
+        _audit_json_bytes(p.read_bytes(), p.name, finding.errors, finding.details)
+    elif ext == ".md":
+        _audit_markdown_bytes(p.read_bytes(), p.name, finding.errors, finding.details)
 
     finding.ok = len(finding.errors) == 0
     return finding
@@ -2523,10 +2835,58 @@ def audit_local_file(
 def audit_local_deliverables(
     paths: list[str] | tuple[str, ...],
     *,
+    required_dirs: list[str] | tuple[str, ...] = (),
     template_baselines: dict[str, list[str]] | list[dict[str, Any]] | None = None,
 ) -> AuditReport:
-    """Audits a list of local deliverable file paths."""
+    """Audits explicit local deliverable files and optional required deliverable directories."""
     findings = [audit_local_file(p, template_baselines=template_baselines) for p in paths]
+    seen_real: set[str] = set()
+    for p in paths:
+        try:
+            seen_real.add(os.path.realpath(str(p)))
+        except OSError:
+            pass
+    for d_raw in required_dirs:
+        dp = pathlib.Path(d_raw)
+        if not dp.is_dir():
+            findings.append(
+                ArtifactFinding(
+                    path=str(dp),
+                    ok=False,
+                    errors=["required deliverable directory does not exist"],
+                )
+            )
+            continue
+        discovered: list[pathlib.Path] = []
+        for cand in sorted(dp.rglob("*")):
+            if (
+                not cand.is_file()
+                or cand.name.startswith(".")
+                or cand.name.startswith("_ple_")
+                or "__pycache__" in cand.parts
+                or ".git" in cand.parts
+                or cand.suffix == ".pyc"
+            ):
+                continue
+            try:
+                rp = os.path.realpath(str(cand))
+            except OSError:
+                rp = str(cand)
+            if rp in seen_real:
+                continue
+            seen_real.add(rp)
+            discovered.append(cand)
+        if not discovered:
+            findings.append(
+                ArtifactFinding(
+                    path=str(dp),
+                    ok=False,
+                    errors=["required deliverable directory contains 0 deliverable files"],
+                )
+            )
+            continue
+        for cand in discovered[:20]:
+            findings.append(audit_local_file(cand, template_baselines=template_baselines))
     passed = all(f.ok for f in findings) if findings else True
     return AuditReport(passed=passed, findings=findings)
 
@@ -2771,13 +3131,17 @@ print(json.dumps({
 def build_container_audit_script(
     paths: tuple[str, ...] | list[str],
     *,
+    required_dirs: tuple[str, ...] | list[str] | None = None,
     xlsx_templates: list[dict[str, Any]] | None = None,
+    initial_snapshot: dict[str, tuple[int, int]] | None = None,
 ) -> str:
-    """Returns a self-contained container-side Python audit command (with deep inside-ZIP, uncached & stale-cached formula, header-only tab, template-sheet/uniform-row XLSX+CSV, stub-DXF, cross-category IFC4 2D/3D clash + spatial-containment/unit-scale/collapsed-MEP, DOCX XML & smart isolated .py scratch checks)."""
+    """Returns a self-contained container-side Python audit command (with directory-level deliverable discovery, deep inside-ZIP, single/cross-sheet Excel formula recompute, header-only tab, template-sheet/uniform-row XLSX+CSV, stub-DXF, cross-category IFC4 2D/3D clash + spatial-containment/unit-scale/collapsed-MEP, DOCX body+header/footer XML, PDF page count, strict JSON/Markdown fenced-JSON & smart isolated .py scratch checks)."""
     py_code = r"""
 import ast, csv, importlib, inspect, io, json, math, os, pathlib, posixpath, py_compile, re, shutil, subprocess, sys, tempfile, time, xml.etree.ElementTree as ET, zipfile
 
 paths = json.loads(os.environ["PLE_AUDIT_PATHS"])
+req_dirs = json.loads(os.environ.get("PLE_AUDIT_DIRS") or "[]")
+init_snap = json.loads(os.environ.get("PLE_AUDIT_INIT_SNAP") or "{}")
 raw_tpls = json.loads(os.environ.get("PLE_XLSX_TEMPLATES") or "[]")
 ERR_TOKS = {"#REF!", "#DIV/0!", "#VALUE!", "#NAME?", "#N/A", "#NUM!", "#NULL!"}
 PH_RE = re.compile(r"^\s*(tbd|tba|todo|xxx+|\?\?\+)\s*$", re.I)
@@ -2788,9 +3152,13 @@ TPL_NAME_RE = re.compile(r"(?:^|[_\-\s])(template|blank|starter|form)(?:[_\-\s]|
 ID_COL_RE = re.compile(r"^(?:id|no|num|number|index|idx|row|seq|phase|year|rev|revision|code|flag|status|type|class|tier|level|grade|item|line|sheet|zone|mark|tag|latitude|longitude|lat|lon|lng|elevation|altitude|hour|day|month|station)$|(?:^|_)(?:id|no|idx|code|flag|phase|year|rev|num)$", re.I)
 DEF_BLANK_SHEETS = {"sheet", "sheet1"}
 MEP_SEG_TYPES = {"IfcPipeSegment", "IfcDuctSegment", "IfcCableSegment", "IfcCableCarrierSegment", "IfcFlowSegment"}
-CELL_REF_RE = re.compile(r"(?<![A-Za-z0-9_.!])\$?([A-Z]{1,3})\$?([1-9]\d*)(?![A-Za-z0-9_(])")
-RANGE_RE = re.compile(r"^\$?([A-Z]{1,3})\$?([1-9]\d*):\$?([A-Z]{1,3})\$?([1-9]\d*)$")
+SHEET_PRE = r"(?:(?:'((?:[^']|'')+)'|([A-Za-z0-9_.]+))!)?"
+CELL_REF_RE = re.compile(r"(?<![A-Za-z0-9_.!'])" + SHEET_PRE + r"\$?([A-Za-z]{1,3})\$?([1-9]\d*)(?![A-Za-z0-9_(])")
+RANGE_RE = re.compile(r"^(?:(?:'((?:[^']|'')+)'|([A-Za-z0-9_. -]+))!)?\$?([A-Za-z]{1,3})\$?([1-9]\d*):\$?([A-Za-z]{1,3})\$?([1-9]\d*)$")
+CELL_ARG_RE = re.compile(r"^(?:(?:'((?:[^']|'')+)'|([A-Za-z0-9_. -]+))!)?\$?([A-Za-z]{1,3})\$?([1-9]\d*)$")
 AGG_RE = re.compile(r"^=\s*(SUM|AVERAGE|AVG|MIN|MAX|COUNT)\s*\(([^()]+)\)\s*$", re.I)
+FENCED_JSON_RE = re.compile(r"```json[ \t]*\r?\n(.*?)```", re.S | re.I)
+FENCED_ANY_RE = re.compile(r"```.*?```", re.S)
 CIRC_HINT_RE = re.compile(r"(?:^|[^a-z])(road|roadway|pavement|corridor|driveway|lane|walkway|sidewalk|apron|parking|circulation|pad|haul|pathway|access[_\s-]?way|fire[_\s-]?lane)(?:$|[^a-z])", re.I)
 BLDG_HINT_RE = re.compile(r"(?:^|[^a-z])(building|massing|facility|hall|plant|structure|block|wing|annex|tower)(?:$|[^a-z])", re.I)
 CIRC_TYPES = {"IfcRoad", "IfcRoadPart", "IfcPavement", "IfcCourse", "IfcCivilElement", "IfcGeographicElement", "IfcTransportElement", "IfcBridge", "IfcBridgePart", "IfcRailway", "IfcRailwayPart"}
@@ -2929,10 +3297,18 @@ def _eval_arith_ast(node):
         raise ValueError("bop")
     raise ValueError("ast")
 
-def _eval_formula(formula, cvals, bad_coords):
+def _norm_sh(q, p, cur):
+    if q is not None:
+        return q.replace("''", "'").strip().lower()
+    if p is not None:
+        return p.strip().lower()
+    return cur.lower()
+
+def _eval_formula(formula, wb_vals, wb_bad, cur_sh):
     f = (formula or "").strip()
-    if not f.startswith("=") or len(f) > 240 or "!" in f:
+    if not f.startswith("=") or len(f) > 240:
         return None
+    ck = cur_sh.lower()
     ma = AGG_RE.match(f)
     if ma:
         fn = ma.group(1).upper()
@@ -2940,27 +3316,34 @@ def _eval_formula(formula, cvals, bad_coords):
         for a in [x.strip() for x in ma.group(2).split(",")]:
             if not a:
                 return None
-            mr = RANGE_RE.match(a.upper())
+            mr = RANGE_RE.match(a)
             if mr:
-                c1, r1, c2, r2 = _col_idx(mr.group(1)), int(mr.group(2)), _col_idx(mr.group(3)), int(mr.group(4))
+                sk = _norm_sh(mr.group(1), mr.group(2), ck)
+                if sk not in wb_vals:
+                    return None
+                cvals, bset = wb_vals[sk], wb_bad.get(sk, set())
+                c1, r1, c2, r2 = _col_idx(mr.group(3)), int(mr.group(4)), _col_idx(mr.group(5)), int(mr.group(6))
                 cl, ch, rl, rh = min(c1, c2), max(c1, c2), min(r1, r2), max(r1, r2)
                 if (ch - cl + 1) * (rh - rl + 1) > 10000:
                     return None
                 for rr in range(rl, rh + 1):
                     for cc in range(cl, ch + 1):
                         k = f"{_idx_col(cc)}{rr}"
-                        if k in bad_coords:
+                        if k in bset:
                             return None
                         if k in cvals:
                             vals.append(cvals[k])
             else:
-                mc = re.match(r"^\$?([A-Z]{1,3})\$?([1-9]\d*)$", a.upper())
+                mc = CELL_ARG_RE.match(a)
                 if mc:
-                    k = f"{mc.group(1)}{mc.group(2)}"
-                    if k in bad_coords:
+                    sk = _norm_sh(mc.group(1), mc.group(2), ck)
+                    if sk not in wb_vals:
                         return None
-                    if k in cvals:
-                        vals.append(cvals[k])
+                    k = f"{mc.group(3).upper()}{mc.group(4)}"
+                    if k in wb_bad.get(sk, set()):
+                        return None
+                    if k in wb_vals[sk]:
+                        vals.append(wb_vals[sk][k])
                 else:
                     try:
                         fv = float(a)
@@ -2987,19 +3370,45 @@ def _eval_formula(formula, cvals, bad_coords):
         return None
     miss = [False]
     def _sr(m):
-        k = f"{m.group(1).upper()}{m.group(2)}"
-        if k in bad_coords or k not in cvals:
+        sk = _norm_sh(m.group(1), m.group(2), ck)
+        k = f"{m.group(3).upper()}{m.group(4)}"
+        if sk not in wb_vals or k in wb_bad.get(sk, set()) or k not in wb_vals[sk]:
             miss[0] = True
             return "0"
-        return repr(cvals[k])
-    sb = CELL_REF_RE.sub(_sr, ex.upper()).replace("^", "**")
-    if miss[0] or not re.match(r"^[0-9.\s+\-*/()E]+$", sb):
+        return repr(wb_vals[sk][k])
+    sb = CELL_REF_RE.sub(_sr, ex).replace("^", "**")
+    if miss[0] or not re.match(r"^[0-9.\s+\-*/()Ee]+$", sb):
         return None
     try:
         res = _eval_arith_ast(ast.parse(sb, mode="eval"))
         return res if math.isfinite(res) else None
     except Exception:
         return None
+
+def _locate_xlsx_hdr(rvals):
+    b_idx, b_sc = 0, -1
+    slim = min(30, max(0, len(rvals) - 5))
+    for ri in range(slim):
+        row = rvals[ri]
+        sc = sum(1 for v in row if isinstance(v, str) and v.strip())
+        nc = sum(1 for v in row if isinstance(v, (int, float)) and not isinstance(v, bool))
+        if sc >= 2 and sc >= nc and sc > b_sc:
+            b_sc, b_idx = sc, ri
+    hrow = rvals[b_idx]
+    rdata = rvals[b_idx + 1:]
+    if b_sc >= 4:
+        mcells = max(2, b_sc // 3)
+        trim = []
+        for r in rdata:
+            nb = sum(1 for v in r if v is not None and str(v).strip() != "")
+            fs = str(r[0]).strip().lower() if r and isinstance(r[0], str) else ""
+            if nb < mcells or (trim and nb <= 3 and re.match(r"^(?:totals?|summary|notes?|subtotal)\b", fs)):
+                if trim:
+                    break
+                continue
+            trim.append(r)
+        return hrow, trim
+    return hrow, rdata
 
 def _unif_cols(hdr, drows):
     if len(drows) < 5:
@@ -3150,6 +3559,7 @@ def audit_xlsx_bytes(raw_bytes, label, errors, warnings=None, details=None, src_
         non_empty = 0
         s_counts, s_rows, s_hdrs, s_top = {}, {}, {}, {}
         unif_out = []
+        wb_num, wb_bad, wb_forms = {}, {}, {}
         for sn in sheetnames:
             ws_v, ws_f = wb_v[sn], wb_f[sn]
             sc = 0
@@ -3195,28 +3605,26 @@ def audit_xlsx_bytes(raw_bytes, label, errors, warnings=None, details=None, src_
             s_rows[sn] = len(rvals)
             s_hdrs[sn] = sum(1 for v in rvals[0] if isinstance(v, str) and v.strip()) if len(rvals) == 1 else 0
             s_top[sn] = ttoks
-            for cu, fs, cv in sforms:
-                if not (isinstance(cv, (int, float)) and not isinstance(cv, bool) and math.isfinite(float(cv))):
-                    continue
-                exp_v = _eval_formula(fs, snum, sbad)
-                if exp_v is None:
-                    continue
-                fcv = float(cv)
-                if abs(fcv - exp_v) > max(1e-3, 1e-3 * abs(exp_v)):
-                    stale.append(f"{sn}!{cu}: '{fs}' -> {exp_v:.6g} != cached {fcv:.6g}")
+            wb_num[sn.lower()] = snum
+            wb_bad[sn.lower()] = sbad
+            wb_forms[sn] = sforms
             if len(rvals) >= 6:
-                h_idx = 0
-                for ri in range(min(5, len(rvals))):
-                    if sum(1 for v in rvals[ri] if isinstance(v, str) and v.strip()) >= 2:
-                        h_idx = ri
-                        break
-                hrow = rvals[h_idx]
-                drows = rvals[h_idx + 1:]
+                hrow, drows = _locate_xlsx_hdr(rvals)
                 ucols = _unif_cols(hrow, drows)
                 if ucols:
                     cdesc = ", ".join(f"{c}={v:g}" for c, v, _ in ucols[:6])
                     warns.append(f"{label}: sheet '{sn}' ({len(drows)} data rows) has suspiciously uniform constant numeric column(s) ({cdesc}) — verify values are physically computed rather than repeated placeholders")
                     unif_out.append({"sheet": sn, "rows": len(drows), "columns": [{"col": c, "value": v, "count": n} for c, v, n in ucols[:6]]})
+        for sn in sheetnames:
+            for cu, fs, cv in wb_forms.get(sn, ()):
+                if not (isinstance(cv, (int, float)) and not isinstance(cv, bool) and math.isfinite(float(cv))):
+                    continue
+                exp_v = _eval_formula(fs, wb_num, wb_bad, sn.lower())
+                if exp_v is None:
+                    continue
+                fcv = float(cv)
+                if abs(fcv - exp_v) > max(1e-3, 1e-3 * abs(exp_v)):
+                    stale.append(f"{sn}!{cu}: '{fs}' -> {exp_v:.6g} != cached {fcv:.6g}")
         if len(sheetnames) >= 2 and not (src_path and _is_tpl_xlsx(src_path)) and any(cnt >= 2 for cnt in s_rows.values()):
             honly = [s for s in sheetnames if s_rows.get(s, 0) == 1 and s_hdrs.get(s, 0) >= 2]
             if honly:
@@ -3272,7 +3680,8 @@ def audit_docx_bytes(raw_bytes, label, errors):
         return
     try:
         with zipfile.ZipFile(io.BytesIO(raw_bytes), "r") as dzf:
-            if "word/document.xml" not in dzf.namelist():
+            names = dzf.namelist()
+            if "word/document.xml" not in names:
                 errors.append(f"{label}: missing word/document.xml")
                 return
             root = ET.fromstring(dzf.read("word/document.xml"))
@@ -3288,6 +3697,22 @@ def audit_docx_bytes(raw_bytes, label, errors):
                         m_in = INLINE_PH_RE.search(txt)
                         if m_in:
                             phs.append(m_in.group(0))
+            for hfn in names:
+                if re.match(r"^word/(?:header|footer)\d*\.xml$", hfn):
+                    try:
+                        hfr = ET.fromstring(dzf.read(hfn))
+                        for pel in hfr.iter(f"{w_ns}p"):
+                            txt = "".join(t.text or "" for t in pel.iter(f"{w_ns}t")).strip()
+                            if not txt:
+                                continue
+                            if PH_RE.match(txt):
+                                phs.append(f"{posixpath.basename(hfn)}:{txt}")
+                            else:
+                                m_in = INLINE_PH_RE.search(txt)
+                                if m_in:
+                                    phs.append(f"{posixpath.basename(hfn)}:{m_in.group(0)}")
+                    except Exception:
+                        pass
             tables = list(root.iter(f"{w_ns}tbl"))
             if not paras and not tables:
                 errors.append(f"{label}: 0 non-empty paragraphs or tables")
@@ -3296,21 +3721,140 @@ def audit_docx_bytes(raw_bytes, label, errors):
     except Exception as exc:
         errors.append(f"{label}: docx XML error {exc}")
 
+def audit_pdf_bytes(raw_bytes, label, errors, warnings=None, details=None):
+    if not raw_bytes.startswith(b"%PDF-"):
+        errors.append(f"{label}: pdf missing %PDF- header")
+        return
+    fmod = pmod = None
+    try:
+        import pymupdf as fmod
+    except ImportError:
+        try:
+            import fitz as fmod
+        except ImportError:
+            try:
+                import pypdf as pmod
+            except ImportError:
+                pass
+    if fmod is not None:
+        try:
+            doc = fmod.open(stream=raw_bytes, filetype="pdf")
+            pgs = len(doc)
+            tlen = sum(len(pg.get_text("text").strip()) for pg in doc)
+            doc.close()
+            if details is not None:
+                details["pages"] = pgs
+                details["text_chars"] = tlen
+            if pgs == 0:
+                errors.append(f"{label}: pdf has 0 pages")
+        except Exception as exc:
+            errors.append(f"{label}: pdf failed to open: {exc}")
+    elif pmod is not None:
+        try:
+            pgs = len(pmod.PdfReader(io.BytesIO(raw_bytes)).pages)
+            if details is not None:
+                details["pages"] = pgs
+            if pgs == 0:
+                errors.append(f"{label}: pdf has 0 pages")
+        except Exception as exc:
+            errors.append(f"{label}: pdf failed to open: {exc}")
+
+def _rej_nonfin(tok):
+    raise ValueError(f"non-RFC-8259 JSON constant: {tok}")
+
+def audit_json_bytes(raw_bytes, label, errors, details=None):
+    try:
+        obj = json.loads(raw_bytes.decode("utf-8-sig"), parse_constant=_rej_nonfin)
+    except Exception as exc:
+        errors.append(f"{label}: invalid JSON: {exc}")
+        return
+    if obj is None or (isinstance(obj, (dict, list, str)) and len(obj) == 0):
+        errors.append(f"{label}: JSON root is empty")
+        return
+    phs, vis = [], [0]
+    def _wk(v, d=0):
+        if d > 12 or vis[0] > 20000 or len(phs) >= 8:
+            return
+        vis[0] += 1
+        if isinstance(v, str):
+            sv = v.strip()
+            if sv:
+                if PH_RE.match(sv):
+                    phs.append(sv[:40])
+                else:
+                    mi = INLINE_PH_RE.search(sv)
+                    if mi:
+                        phs.append(mi.group(0)[:40])
+        elif isinstance(v, dict):
+            for x in v.values():
+                _wk(x, d + 1)
+        elif isinstance(v, list):
+            for x in v:
+                _wk(x, d + 1)
+    _wk(obj)
+    if phs:
+        errors.append(f"{label}: JSON contains {len(phs)} unresolved placeholder(s): {', '.join(phs[:6])}")
+
+def audit_md_bytes(raw_bytes, label, errors, details=None):
+    txt = raw_bytes.decode("utf-8-sig", errors="replace")
+    if not txt.strip():
+        errors.append(f"{label}: markdown file is empty/whitespace-only")
+        return
+    jblks = FENCED_JSON_RE.findall(txt)
+    if details is not None:
+        details["chars"] = len(txt)
+        if jblks:
+            details["fenced_json_blocks"] = len(jblks)
+    for bi, blk in enumerate(jblks, start=1):
+        try:
+            json.loads(blk, parse_constant=_rej_nonfin)
+        except Exception as exc:
+            errors.append(f"{label}: invalid fenced ```json block #{bi}: {exc}")
+    prose = FENCED_ANY_RE.sub("", txt)
+    phs = []
+    for mi in INLINE_PH_RE.finditer(prose):
+        phs.append(mi.group(0))
+        if len(phs) >= 8:
+            break
+    if phs:
+        errors.append(f"{label}: markdown contains {len(phs)} unresolved template placeholder(s): {', '.join(phs[:6])}")
+
 def _fmt_ifc_stmts(stmts, max_rules=6, max_chars=300):
     grouped = {}
     for s in stmts:
         raw = str(s.get("message", s)) if isinstance(s, dict) else str(s)
+        inst, aname = "", ""
+        if isinstance(s, dict):
+            io_obj = s.get("instance")
+            if io_obj is not None:
+                inst = str(io_obj).strip()[:100]
+            aname = str(s.get("attribute") or "").strip()
         lines = [ln.strip() for ln in raw.splitlines() if ln.strip() and not (set(ln.strip()) <= {"^", "~", "-"})]
-        inst, rest = "", []
+        rest = []
+        prev_on_inst = False
         for ln in lines:
             if ln == "On instance:":
+                prev_on_inst = True
                 continue
-            if ln.startswith("#") and not inst:
+            if prev_on_inst:
+                prev_on_inst = False
+                if ln.startswith("#"):
+                    if not inst:
+                        inst = ln[:100]
+                    continue
+            if ln.startswith("#") and inst and (ln == inst or ln.startswith(inst)):
+                continue
+            if ln.startswith("#") and not inst and (not rest or rest[-1] != "Value:"):
                 inst = ln[:100]
+                continue
+            if len(ln) > 160 and ln.startswith("<attribute "):
+                ma = re.match(r"^<attribute\s+([A-Za-z0-9_?]+)", ln)
+                an = ma.group(1) if ma else (aname or "value")
+                rest.append(f"<attribute {an}: <select ...>>")
             else:
                 rest.append(ln)
         reason = " | ".join(rest) if rest else raw.strip()
-        key = re.sub(r"#\d+", "#N", re.sub(r"'[^']*'", "'...'", reason))[:120]
+        key = re.sub(r"#\d+", "#N", re.sub(r"'[^']*'", "'...'", reason))[:140]
         summary = f"{inst} -> {reason}" if inst else reason
         if key not in grouped:
             grouped[key] = [1, summary[:max_chars]]
@@ -3883,7 +4427,8 @@ def audit_dxf_file(fp, label, errors, details=None, warnings=None):
         errors.append(f"{label}: dxf error {exc}")
 
 out = []
-for raw in paths:
+seen_audit_real = set()
+def _audit_one_path(raw):
     p = pathlib.Path(raw)
     item = {"path": raw, "ok": False, "size": 0, "mtime": 0, "errors": [], "warnings": [], "details": {}}
     if p.is_symlink():
@@ -3947,10 +4492,11 @@ for raw in paths:
                             elif mext == ".csv":
                                 audit_csv_bytes(zf.read(info.filename), f"zip:{info.filename}", item["errors"], item["warnings"], item["details"])
                             elif mext == ".pdf":
-                                if zf.read(info.filename)[:5] != b"%PDF-":
-                                    item["errors"].append(f"zip member {info.filename} invalid pdf header")
+                                audit_pdf_bytes(zf.read(info.filename), f"zip:{info.filename}", item["errors"], item["warnings"])
                             elif mext == ".json":
-                                json.loads(zf.read(info.filename).decode("utf-8"))
+                                audit_json_bytes(zf.read(info.filename), f"zip:{info.filename}", item["errors"])
+                            elif mext == ".md":
+                                audit_md_bytes(zf.read(info.filename), f"zip:{info.filename}", item["errors"])
                             elif mext == ".py":
                                 compile(zf.read(info.filename).decode("utf-8", errors="replace"), info.filename, "exec")
                 elif ext == ".py":
@@ -3983,9 +4529,11 @@ for raw in paths:
                                 elif oname.endswith(".xlsx"):
                                     audit_xlsx_bytes(tout.read_bytes(), f"generated:{oname}", item["errors"], item["warnings"], item["details"], src_path=None, member_name=oname, baselines=eff_tpls)
                                 elif oname.endswith(".json"):
-                                    json.loads(tout.read_text(encoding="utf-8"))
+                                    audit_json_bytes(tout.read_bytes(), f"generated:{oname}", item["errors"], item["details"])
                 elif ext == ".json":
-                    json.loads(p.read_text(encoding="utf-8"))
+                    audit_json_bytes(p.read_bytes(), p.name, item["errors"], item["details"])
+                elif ext == ".md":
+                    audit_md_bytes(p.read_bytes(), p.name, item["errors"], item["details"])
                 elif ext == ".ifc":
                     audit_ifc_file(p, p.name, item["errors"], item["details"], item["warnings"])
                 elif ext == ".dxf":
@@ -3997,18 +4545,81 @@ for raw in paths:
                 elif ext == ".docx":
                     audit_docx_bytes(p.read_bytes(), p.name, item["errors"])
                 elif ext == ".pdf":
-                    if not p.read_bytes()[:5] == b"%PDF-":
-                        item["errors"].append("missing %PDF- header")
+                    audit_pdf_bytes(p.read_bytes(), p.name, item["errors"], item["warnings"], item["details"])
             except Exception as exc:
                 item["errors"].append(f"{type(exc).__name__}: {exc}")
     item["ok"] = len(item["errors"]) == 0
-    out.append(item)
+    return item
+
+for raw in paths:
+    try:
+        seen_audit_real.add(os.path.realpath(raw))
+    except OSError:
+        pass
+    out.append(_audit_one_path(raw))
+
+for d_raw in req_dirs:
+    dp = pathlib.Path(d_raw)
+    if not dp.is_dir():
+        msg = "required deliverable directory does not exist"
+        if init_snap:
+            alts = []
+            for r_dir in (os.getcwd(), "/app/files", "/filesystem", "/workspace"):
+                if not os.path.isdir(r_dir):
+                    continue
+                for dpath, dns, fns in os.walk(r_dir):
+                    dns[:] = [d for d in sorted(dns) if d not in (".git", "__pycache__", "node_modules", ".venv")]
+                    for fn in sorted(fns):
+                        if fn.startswith(".") or fn.startswith("_ple_") or fn.endswith(".pyc"):
+                            continue
+                        fp = os.path.join(dpath, fn)
+                        if fp not in init_snap:
+                            alts.append(fp)
+                        if len(alts) >= 3:
+                            break
+                    if len(alts) >= 3:
+                        break
+            if alts:
+                msg += f" (found newly created file(s) outside required dir: {', '.join(alts[:3])} — move/copy into {d_raw})"
+        out.append({"path": d_raw, "ok": False, "size": 0, "mtime": 0, "errors": [msg], "warnings": [], "details": {}})
+        continue
+    found_files = []
+    for dpath, dns, fns in os.walk(str(dp)):
+        dns[:] = [d for d in sorted(dns) if d not in (".git", "__pycache__", "node_modules", ".venv")]
+        for fn in sorted(fns):
+            if fn.startswith(".") or fn.startswith("_ple_") or fn.endswith(".pyc"):
+                continue
+            fp = os.path.join(dpath, fn)
+            try:
+                rp = os.path.realpath(fp)
+                st = os.stat(fp)
+            except OSError:
+                continue
+            if rp in seen_audit_real:
+                continue
+            prev = init_snap.get(fp)
+            if prev is not None and prev[0] == st.st_size and prev[1] == int(st.st_mtime):
+                continue
+            seen_audit_real.add(rp)
+            found_files.append(fp)
+    if not found_files:
+        out.append({"path": d_raw, "ok": False, "size": 0, "mtime": 0, "errors": ["required deliverable directory contains 0 new/modified deliverable files"], "warnings": [], "details": {}})
+        continue
+    for fp in found_files[:20]:
+        out.append(_audit_one_path(fp))
+
 print(json.dumps({"passed": all(x["ok"] for x in out), "findings": out}))
 """.strip()
-    tpl_prefix = ""
+    prefixes = []
     if xlsx_templates:
-        tpl_prefix = f"PLE_XLSX_TEMPLATES={json.dumps(json.dumps(list(xlsx_templates)))} "
-    return f"{tpl_prefix}PLE_AUDIT_PATHS={json.dumps(json.dumps(list(paths)))} python3 -c {json.dumps(py_code)}"
+        prefixes.append(f"PLE_XLSX_TEMPLATES={json.dumps(json.dumps(list(xlsx_templates)))}")
+    if required_dirs:
+        prefixes.append(f"PLE_AUDIT_DIRS={json.dumps(json.dumps(list(required_dirs)))}")
+    if initial_snapshot and required_dirs:
+        snap_j = json.dumps({k: [v[0], v[1]] for k, v in initial_snapshot.items()})
+        prefixes.append(f"PLE_AUDIT_INIT_SNAP={json.dumps(snap_j)}")
+    prefixes.append(f"PLE_AUDIT_PATHS={json.dumps(json.dumps(list(paths)))}")
+    return " ".join(prefixes) + f" python3 -c {json.dumps(py_code)}"
 
 
 def build_container_mirror_sync_script(paths: tuple[str, ...] | list[str]) -> str:
@@ -4121,7 +4732,10 @@ mime = "image/png"
 try:
     if ext == ".pdf":
         try:
-            import fitz
+            try:
+                import pymupdf as fitz
+            except ImportError:
+                import fitz
             doc = fitz.open(str(path))
             total_pages = len(doc)
             idx = max(0, min(page_num - 1, total_pages - 1))

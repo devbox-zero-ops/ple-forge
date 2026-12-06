@@ -304,11 +304,15 @@ def _handle_request(
                 }
             # Support `PLE_AUDIT_PATHS=... python3 -c ...` cross-platform on Windows too!
             if "PLE_AUDIT_PATHS=" in cmd and "python3 -c" in cmd:
-                # Extract optional template baselines and paths, then run verifier.audit_local_deliverables mapped to sandbox
+                def _extract_env_json(prefix: str) -> Any:
+                    m_env = re.search(rf'(?:^|\s){re.escape(prefix)}=("(?:[^"\\]|\\.)*")', cmd)
+                    if not m_env:
+                        return None
+                    return json.loads(json.loads(m_env.group(1)))
+
                 mapped_tpls: list[dict[str, Any]] | None = None
-                if "PLE_XLSX_TEMPLATES=" in cmd:
-                    raw_t = cmd.split("PLE_XLSX_TEMPLATES=", 1)[1].split(" PLE_AUDIT_PATHS=", 1)[0]
-                    parsed_t = json.loads(json.loads(raw_t))
+                parsed_t = _extract_env_json("PLE_XLSX_TEMPLATES")
+                if isinstance(parsed_t, list):
                     mapped_tpls = []
                     for item_t in parsed_t:
                         if not isinstance(item_t, dict) or not item_t.get("sheets"):
@@ -323,8 +327,18 @@ def _handle_request(
                         except ValueError:
                             mp_t = tp
                         mapped_tpls.append({**item_t, "path": mp_t})
-                m = cmd.split("PLE_AUDIT_PATHS=", 1)[1].split(" python3 -c", 1)[0]
-                raw_paths = json.loads(json.loads(m))
+                raw_paths = _extract_env_json("PLE_AUDIT_PATHS") or []
+                raw_dirs = _extract_env_json("PLE_AUDIT_DIRS") or []
+                audit_init_snap = _extract_env_json("PLE_AUDIT_INIT_SNAP") or {}
+
+                def _local_to_posix(lp: pathlib.Path) -> str:
+                    try:
+                        rel_p = lp.resolve().relative_to(sandbox_dir.resolve()).as_posix()
+                        wd_c = (workdir or "/").rstrip("/")
+                        return f"{wd_c}/{rel_p}" if wd_c else f"/{rel_p}"
+                    except ValueError:
+                        return str(lp)
+
                 mapped = [
                     str(
                         _resolve_sandbox_path(
@@ -335,6 +349,7 @@ def _handle_request(
                 ]
                 rep = verifier.audit_local_deliverables(mapped, template_baselines=mapped_tpls)
                 findings_out = []
+                seen_real_sb = {os.path.realpath(mp) for mp in mapped}
                 for orig, mp, f in zip(raw_paths, mapped, rep.findings):
                     errs = list(f.errors)
                     if not pathlib.Path(mp).exists():
@@ -343,8 +358,7 @@ def _handle_request(
                         if bname:
                             for cand in sorted(sandbox_dir.rglob(bname)):
                                 if cand.is_file() and cand.stat().st_size > 0 and str(cand.resolve()) != str(pathlib.Path(mp).resolve()):
-                                    rel_c = cand.relative_to(sandbox_dir).as_posix()
-                                    alters.append(f"{workdir.rstrip('/')}/{rel_c}")
+                                    alters.append(_local_to_posix(cand))
                             if tmp_dir is not None and tmp_dir.is_dir():
                                 for cand in sorted(tmp_dir.rglob(bname)):
                                     if cand.is_file() and cand.stat().st_size > 0:
@@ -371,8 +385,93 @@ def _handle_request(
                             "details": f.details,
                         }
                     )
+                for d_orig in raw_dirs:
+                    dp = _resolve_sandbox_path(
+                        d_orig, sandbox_dir, workdir, tmp_dir=tmp_dir, path_aliases=path_aliases
+                    )
+                    if not dp.is_dir():
+                        err_msg = "required deliverable directory does not exist"
+                        if isinstance(audit_init_snap, dict) and audit_init_snap:
+                            alts: list[str] = []
+                            for cand in sorted(sandbox_dir.rglob("*")):
+                                if (
+                                    not cand.is_file()
+                                    or cand.name.startswith(".")
+                                    or cand.name.startswith("_ple_")
+                                    or "__pycache__" in cand.parts
+                                    or cand.suffix == ".pyc"
+                                ):
+                                    continue
+                                cp = _local_to_posix(cand)
+                                if cp not in audit_init_snap:
+                                    alts.append(cp)
+                                if len(alts) >= 3:
+                                    break
+                            if alts:
+                                err_msg += (
+                                    f" (found newly created file(s) outside required dir: {', '.join(alts[:3])} — "
+                                    f"move/copy into {d_orig})"
+                                )
+                        findings_out.append(
+                            {
+                                "path": d_orig,
+                                "ok": False,
+                                "size": 0,
+                                "mtime": 0,
+                                "errors": [err_msg],
+                                "warnings": [],
+                                "details": {},
+                            }
+                        )
+                        continue
+                    found_cands: list[pathlib.Path] = []
+                    for cand in sorted(dp.rglob("*")):
+                        if (
+                            not cand.is_file()
+                            or cand.name.startswith(".")
+                            or cand.name.startswith("_ple_")
+                            or "__pycache__" in cand.parts
+                            or cand.suffix == ".pyc"
+                        ):
+                            continue
+                        rp_c = os.path.realpath(str(cand))
+                        if rp_c in seen_real_sb:
+                            continue
+                        cp_c = _local_to_posix(cand)
+                        st_c = cand.stat()
+                        prev_c = audit_init_snap.get(cp_c) if isinstance(audit_init_snap, dict) else None
+                        if prev_c is not None and prev_c[0] == st_c.st_size and prev_c[1] == int(st_c.st_mtime):
+                            continue
+                        seen_real_sb.add(rp_c)
+                        found_cands.append(cand)
+                    if not found_cands:
+                        findings_out.append(
+                            {
+                                "path": d_orig,
+                                "ok": False,
+                                "size": 0,
+                                "mtime": 0,
+                                "errors": ["required deliverable directory contains 0 new/modified deliverable files"],
+                                "warnings": [],
+                                "details": {},
+                            }
+                        )
+                        continue
+                    for cand in found_cands[:20]:
+                        cf = verifier.audit_local_file(cand, template_baselines=mapped_tpls)
+                        findings_out.append(
+                            {
+                                "path": _local_to_posix(cand),
+                                "ok": cf.ok,
+                                "size": cf.size,
+                                "mtime": int(cand.stat().st_mtime),
+                                "errors": cf.errors,
+                                "warnings": cf.warnings,
+                                "details": cf.details,
+                            }
+                        )
                 payload = {
-                    "passed": rep.passed,
+                    "passed": all(x["ok"] for x in findings_out) if findings_out else True,
                     "findings": findings_out,
                 }
                 return {
@@ -552,7 +651,10 @@ def _handle_request(
                     total_pages = 1
                     mime = "image/png"
                     if target.suffix.lower() == ".pdf":
-                        import fitz  # type: ignore
+                        try:
+                            import pymupdf as fitz  # type: ignore
+                        except ImportError:
+                            import fitz  # type: ignore
 
                         doc = fitz.open(str(target))
                         total_pages = len(doc)

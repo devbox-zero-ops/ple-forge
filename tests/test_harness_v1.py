@@ -577,8 +577,14 @@ def test_deep_inside_zip_member_integrity_detection(tmp_path: pathlib.Path) -> N
     assert "invalid JSON" in joined
 
     good_zip = tmp_path / "submission_good.zip"
+    import pymupdf
+
+    _pdoc = pymupdf.open()
+    _pdoc.new_page().insert_text((72, 72), "Calc Report OK")
+    _valid_pdf = _pdoc.tobytes()
+    _pdoc.close()
     with zipfile.ZipFile(good_zip, "w") as zf:
-        zf.writestr("calc_report.pdf", b"%PDF-1.4\n1 0 obj<<>>endobj\n%%EOF")
+        zf.writestr("calc_report.pdf", _valid_pdf)
         zf.writestr("ok.py", "x = 1 + 2\n")
         zf.writestr("ok.json", '{"status": "ok"}')
     f_good = verifier.audit_local_file(good_zip)
@@ -4244,7 +4250,7 @@ def test_v214_stage4_readonly_verifier_mutation_guard_and_zero_benchmark_leakage
     )
     assert sim.error_message is None
     assert any("read-only verifier mutated deliverable(s) via bash with audit warnings" in lg for lg in sim.logs), sim.logs
-    assert any("PLE-Forge v2.14 finished:" in lg for lg in sim.logs), sim.logs
+    assert any("PLE-Forge v2.15 finished:" in lg for lg in sim.logs), sim.logs
     # Final zip on disk must contain the restored clean CSV, NOT the verifier's uniform dummy CSV!
     with zipfile.ZipFile(tmp_path / "output" / "submission.zip") as zf:
         final_csv = zf.read("schedule.csv").decode("utf-8")
@@ -4268,6 +4274,459 @@ def test_v214_stage4_readonly_verifier_mutation_guard_and_zero_benchmark_leakage
     ):
         assert forbidden not in v_src, f"Benchmark string leaked into verifier.py: {forbidden}"
         assert forbidden not in h_src, f"Benchmark string leaked into harness_v1.py: {forbidden}"
+
+
+# ---------------------------------------------------------------------------
+# v2.15 Regression Tests: Directory Deliverable Contracts (29/29 Recall),
+# Cross-Sheet Excel Formula Recompute & Multi-Row Table Header Detection,
+# Markdown/JSON/PDF/DOCX-Header-Footer Audits, IFC SELECT Diagnostic Fix,
+# and Zero-Benchmark-Hardcoding Integrity Guard
+# ---------------------------------------------------------------------------
+
+
+def test_v215_directory_deliverable_contract_and_prefinish_gate(
+    tmp_path: pathlib.Path,
+) -> None:
+    """Regression test (v2.15): extracts general output-directory contracts, enforces them in Stage 3 pre-finish gate, and avoids spurious/negated dirs."""
+    import os
+    import subprocess
+
+    # 1. Directory-only deliverable phrasing (generic unseen prompts)
+    instr_dir = (
+        "Prepare an engineering validation memo as a Word document.\n\n"
+        "## Where to put your answer\n"
+        "Save the files that make up your answer under `output/` in this workspace, "
+        "creating that directory if it does not exist. Do not save into `input/` or `templates/`.\n"
+    )
+    c_dir = verifier.extract_deliverable_contract(instr_dir, "/app/files")
+    assert c_dir.required_files == ()
+    assert c_dir.required_dirs == ("/app/files/output",)
+    blk = c_dir.to_prompt_block()
+    assert "deliverable directory/directories" in blk and "`/app/files/output/`" in blk
+
+    # 2. Negated and input directories are NEVER captured; dir already covered by required_files is NOT duplicated
+    instr_zip = (
+        "Write the six CSVs into `output/`, not into `project/inputs/`. "
+        "Then package them into `/filesystem/proj_x/output/submission.zip`.\n"
+    )
+    c_zip = verifier.extract_deliverable_contract(instr_zip, "/filesystem/proj_x")
+    assert c_zip.required_files == ("/filesystem/proj_x/output/submission.zip",)
+    assert c_zip.required_dirs == ()
+
+    instr_abs_dir = "Export all final figures and memos into `/app/deliverables/` before finishing."
+    c_abs = verifier.extract_deliverable_contract(instr_abs_dir, "/app")
+    assert c_abs.required_dirs == ("/app/deliverables",)
+
+    # 3. Local audit_local_deliverables enforces required_dirs (empty -> FAIL, populated valid -> PASS)
+    rep_missing = verifier.audit_local_deliverables([], required_dirs=[str(tmp_path / "out_dir")])
+    assert not rep_missing.passed
+    assert any("does not exist" in e for e in rep_missing.findings[0].errors)
+
+    (tmp_path / "out_dir").mkdir()
+    rep_empty = verifier.audit_local_deliverables([], required_dirs=[str(tmp_path / "out_dir")])
+    assert not rep_empty.passed
+    assert any("0 deliverable files" in e for e in rep_empty.findings[0].errors)
+
+    (tmp_path / "out_dir" / "memo.md").write_text("# Summary\nAll checks passed.\n", encoding="utf-8")
+    rep_ok = verifier.audit_local_deliverables([], required_dirs=[str(tmp_path / "out_dir")])
+    assert rep_ok.passed
+
+    # 4. End-to-end Stage-3 pre-finish gate on a directory-deliverable task:
+    #    Turn 1: writes stray file outside output/ -> BLOCKED with relocation hint
+    #    Turn 2: writes broken fenced-JSON markdown into output/ -> BLOCKED
+    #    Turn 3: writes clean markdown into output/ -> PASS!
+    sb = tmp_path / "sandbox"
+    sb.mkdir()
+    (sb / "input_note.txt").write_text("baseline data", encoding="utf-8")
+
+    llm = ScriptedLLM(
+        [
+            harness_v1.ModelReply(
+                message={
+                    "role": "assistant",
+                    "content": None,
+                    "tool_calls": [
+                        {
+                            "id": "tc_1",
+                            "type": "function",
+                            "function": {
+                                "name": "write_file",
+                                "arguments": json.dumps({"path": "/app/stray_memo.md", "content": "# Stray\n"}),
+                            },
+                        }
+                    ],
+                },
+                finish_reason="tool_calls",
+                input_tokens=200,
+                output_tokens=20,
+            ),
+            harness_v1.ModelReply(
+                message={"role": "assistant", "content": "Done with stray memo."},
+                finish_reason="stop",
+                input_tokens=250,
+                output_tokens=15,
+            ),
+            harness_v1.ModelReply(
+                message={
+                    "role": "assistant",
+                    "content": None,
+                    "tool_calls": [
+                        {
+                            "id": "tc_2",
+                            "type": "function",
+                            "function": {
+                                "name": "write_file",
+                                "arguments": json.dumps(
+                                    {
+                                        "path": "/app/output/summary.md",
+                                        "content": "# Basis\n```json\n{\"val\": 12,}\n```\n",
+                                    }
+                                ),
+                            },
+                        }
+                    ],
+                },
+                finish_reason="tool_calls",
+                input_tokens=300,
+                output_tokens=25,
+            ),
+            harness_v1.ModelReply(
+                message={"role": "assistant", "content": "Wrote output/summary.md."},
+                finish_reason="stop",
+                input_tokens=350,
+                output_tokens=15,
+            ),
+            harness_v1.ModelReply(
+                message={
+                    "role": "assistant",
+                    "content": None,
+                    "tool_calls": [
+                        {
+                            "id": "tc_3",
+                            "type": "function",
+                            "function": {
+                                "name": "write_file",
+                                "arguments": json.dumps(
+                                    {
+                                        "path": "/app/output/summary.md",
+                                        "content": "# Basis\n```json\n{\"val\": 12}\n```\nVerified cleanly.\n",
+                                    }
+                                ),
+                            },
+                        }
+                    ],
+                },
+                finish_reason="tool_calls",
+                input_tokens=400,
+                output_tokens=25,
+            ),
+            harness_v1.ModelReply(
+                message={"role": "assistant", "content": "Final verified summary in output/."},
+                finish_reason="stop",
+                input_tokens=450,
+                output_tokens=15,
+            ),
+        ]
+    )
+    sim = asyncio.run(
+        local_runner.run_local_protocol_session(
+            instruction="Review input_note.txt. Save the files that make up your answer under `output/` in this workspace.",
+            sandbox_dir=sb,
+            workdir="/app",
+            llm_client=llm,
+            config=harness_v1.HarnessConfig(
+                model_name="gemini-4-neon",
+                enable_workspace_probe=True,
+                enable_prefinish_gate=True,
+                max_verify_rounds=0,
+            ),
+        )
+    )
+    assert sim.error_message is None
+    assert "Final verified summary" in (sim.done_message or "")
+    logs_joined = "\n".join(sim.logs)
+    assert "required deliverable directory does not exist" in logs_joined and "/app/stray_memo.md" in logs_joined
+    assert "invalid fenced ```json block #1" in logs_joined
+
+    # 5. Real container script subprocess parity for required_dirs
+    cmd = verifier.build_container_audit_script([], required_dirs=[str(sb / "output")])
+    py_src = json.loads(cmd.split(" python3 -c ", 1)[1])
+    c_script = tmp_path / "_run_dir_audit_v215.py"
+    c_script.write_text(py_src, encoding="utf-8")
+    env = dict(os.environ)
+    env.pop("PYTHONHOME", None)
+    env.pop("PYTHONPATH", None)
+    env["PLE_AUDIT_PATHS"] = json.dumps([])
+    env["PLE_AUDIT_DIRS"] = json.dumps([str(sb / "output")])
+    proc = subprocess.run([sys.executable, str(c_script)], env=env, capture_output=True, text=True, timeout=30)
+    assert proc.returncode == 0, proc.stderr
+    c_data = json.loads(proc.stdout.strip().splitlines()[-1])
+    assert c_data["passed"] is True and len(c_data["findings"]) == 1
+
+
+def test_v215_cross_sheet_excel_formula_recompute_and_multiline_header_locator(
+    tmp_path: pathlib.Path,
+) -> None:
+    """Regression test (v2.15): recomputes cross-sheet Excel formulas (`Sheet!Cell`, `'Sheet Name'!Range`) and locates true table headers below multi-row title/key blocks."""
+    import os
+    import subprocess
+    import xml.etree.ElementTree as ET
+    import zipfile
+
+    import openpyxl
+
+    def _inject_cached_values(src_xlsx: pathlib.Path, dst_xlsx: pathlib.Path, sheet_xml_map: dict[str, dict[str, str]]) -> None:
+        with zipfile.ZipFile(src_xlsx, "r") as zin, zipfile.ZipFile(dst_xlsx, "w") as zout:
+            for item in zin.infolist():
+                raw = zin.read(item.filename)
+                if item.filename in sheet_xml_map:
+                    ns = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+                    ET.register_namespace("", ns)
+                    root = ET.fromstring(raw)
+                    for c_el in root.iter(f"{{{ns}}}c"):
+                        ref = c_el.attrib.get("r", "")
+                        if ref in sheet_xml_map[item.filename]:
+                            v_el = c_el.find(f"{{{ns}}}v")
+                            if v_el is None:
+                                v_el = ET.SubElement(c_el, f"{{{ns}}}v")
+                            v_el.text = sheet_xml_map[item.filename][ref]
+                    raw = ET.tostring(root, encoding="utf-8", xml_declaration=True)
+                zout.writestr(item, raw)
+
+    # 1. Cross-sheet Excel workbook: Markups!$B$2 + 'Line Items'!B2:B4
+    raw_wb = tmp_path / "xsheet_raw.xlsx"
+    wb = openpyxl.Workbook()
+    ws_m = wb.active
+    ws_m.title = "Markups"
+    ws_m.append(["Item", "Pct"])
+    ws_m.append(["Overhead", 15.0])
+    ws_li = wb.create_sheet("Line Items")
+    ws_li.append(["Code", "Cost"])
+    ws_li.append(["A", 100.0])
+    ws_li.append(["B", 200.0])
+    ws_li.append(["C", 300.0])
+    ws_sum = wb.create_sheet("Summary")
+    ws_sum.append(["Metric", "Value"])
+    ws_sum.append(["BaseTotal", "=SUM('Line Items'!B2:B4)"])
+    ws_sum.append(["WithOverhead", "=B2*(1+Markups!$B$2/100)"])
+    wb.save(raw_wb)
+
+    # Clean cached cross-sheet values (BaseTotal=600, WithOverhead=690) -> 0 errors!
+    clean_wb = tmp_path / "xsheet_clean.xlsx"
+    _inject_cached_values(raw_wb, clean_wb, {"xl/worksheets/sheet3.xml": {"B2": "600", "B3": "690"}})
+    f_clean = verifier.audit_local_file(clean_wb)
+    assert f_clean.ok, f_clean.errors
+
+    # Stale cached cross-sheet values (Markups changed to 15% but B3 cached as 650, B2 cached as 500) -> MUST catch BOTH!
+    stale_wb = tmp_path / "xsheet_stale.xlsx"
+    _inject_cached_values(raw_wb, stale_wb, {"xl/worksheets/sheet3.xml": {"B2": "500", "B3": "650"}})
+    f_stale = verifier.audit_local_file(stale_wb)
+    assert not f_stale.ok
+    s_err = " || ".join(f_stale.errors)
+    assert "stale/inconsistent cached formula" in s_err and "Summary!B2" in s_err and "Summary!B3" in s_err, s_err
+
+    # 2. Multi-row title/legend block above Row 12 real table header + Totals footer
+    key_wb = tmp_path / "legend_above_table.xlsx"
+    wb2 = openpyxl.Workbook()
+    ws2 = wb2.active
+    ws2.title = "Log"
+    ws2.append(["Field Placement Log"])
+    ws2.append(["Column Key"])
+    for k_i in range(1, 9):
+        ws2.append([f"Key{k_i}", f"Description for field {k_i}"])
+    ws2.append(["RowNo", "LiftDate", "SpecThkIn", "PadAreaSf", "MeasuredVal", "Notes"])
+    for r_i in range(1, 7):
+        ws2.append([r_i, f"2026-07-0{r_i}", 8.0, 11400.0, 95.0 + r_i, f"Lift {r_i}"])
+    ws2.append(["Totals", None, "6 lifts"])
+    ws2.append(["Summary", None, "Complete"])
+    wb2.save(key_wb)
+
+    f_key = verifier.audit_local_file(key_wb)
+    assert f_key.ok, f_key.errors
+    w_key = " || ".join(f_key.warnings)
+    # Must identify the exact 6 data rows and real headers (SpecThkIn, PadAreaSf), NEVER col_3/col_4 or 16 rows!
+    assert "(6 data rows)" in w_key and "SpecThkIn=8" in w_key and "PadAreaSf=11400" in w_key, w_key
+    assert "col_3" not in w_key and "col_4" not in w_key, w_key
+
+    # 3. Container audit script parity check on stale cross-sheet + multi-row header workbooks
+    cmd = verifier.build_container_audit_script([str(clean_wb), str(stale_wb), str(key_wb)])
+    py_src = json.loads(cmd.split(" python3 -c ", 1)[1])
+    c_script = tmp_path / "_run_xsheet_v215.py"
+    c_script.write_text(py_src, encoding="utf-8")
+    env = dict(os.environ)
+    env.pop("PYTHONHOME", None)
+    env.pop("PYTHONPATH", None)
+    env["PLE_AUDIT_PATHS"] = json.dumps([str(clean_wb), str(stale_wb), str(key_wb)])
+    proc = subprocess.run([sys.executable, str(c_script)], env=env, capture_output=True, text=True, timeout=30)
+    assert proc.returncode == 0, proc.stderr
+    c_data = json.loads(proc.stdout.strip().splitlines()[-1])
+    assert c_data["findings"][0]["ok"] is True
+    assert c_data["findings"][1]["ok"] is False and "Summary!B2" in " ".join(c_data["findings"][1]["errors"])
+    assert c_data["findings"][2]["ok"] is True and "SpecThkIn=8" in " ".join(c_data["findings"][2]["warnings"])
+
+
+def test_v215_markdown_json_pdf_docx_header_footer_and_ifc_select_formatter(
+    tmp_path: pathlib.Path,
+) -> None:
+    """Regression test (v2.15): validates .md fenced JSON & placeholders, strict RFC-8259 .json, .pdf page count, .docx header/footer placeholders, and IFC SELECT diagnostic preservation."""
+    import os
+    import subprocess
+    import zipfile
+
+    # 1. Markdown (.md) audit: broken fenced JSON + prose placeholder caught; clean + code-block example passes
+    bad_md = tmp_path / "bad_basis.md"
+    bad_md.write_text("# Design Basis\n```json\n{\"ok\": NaN}\n```\nResult: [TBD]\n", encoding="utf-8")
+    f_bmd = verifier.audit_local_file(bad_md)
+    assert not f_bmd.ok
+    bmd_e = " || ".join(f_bmd.errors)
+    assert "invalid fenced ```json block #1" in bmd_e and "[TBD]" in bmd_e, bmd_e
+
+    good_md = tmp_path / "good_basis.md"
+    good_md.write_text("# Design Basis\n```json\n{\"status\": \"verified\", \"margin\": 1.25}\n```\n```\nExample [TBD] inside code fence\n```\nAll limits satisfied.\n", encoding="utf-8")
+    f_gmd = verifier.audit_local_file(good_md)
+    assert f_gmd.ok, f_gmd.errors
+    assert f_gmd.details.get("fenced_json_blocks") == 1
+
+    # 2. Strict JSON (.json) audit: NaN, empty {}, placeholder string caught; valid populated passes
+    nan_json = tmp_path / "nan.json"
+    nan_json.write_text('{"capacity": NaN}', encoding="utf-8")
+    assert not verifier.audit_local_file(nan_json).ok
+
+    empty_json = tmp_path / "empty.json"
+    empty_json.write_text("{}", encoding="utf-8")
+    assert not verifier.audit_local_file(empty_json).ok
+
+    ph_json = tmp_path / "ph.json"
+    ph_json.write_text('{"section": "TBD", "note": "{{INSERT}}"}', encoding="utf-8")
+    f_phj = verifier.audit_local_file(ph_json)
+    assert not f_phj.ok and "unresolved placeholder" in " ".join(f_phj.errors)
+
+    ok_json = tmp_path / "ok.json"
+    ok_json.write_text('{"load_kn": 420.5, "status": "PASS"}', encoding="utf-8")
+    assert verifier.audit_local_file(ok_json).ok
+
+    # 3. DOCX header/footer placeholder audit (word/header1.xml & word/footer1.xml)
+    def _make_docx(out_p: pathlib.Path, body_txt: str, hdr_txt: str) -> None:
+        w = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+        with zipfile.ZipFile(out_p, "w") as zf:
+            zf.writestr(
+                "word/document.xml",
+                f'<w:document xmlns:w="{w}"><w:body><w:p><w:r><w:t>{body_txt}</w:t></w:r></w:p></w:body></w:document>',
+            )
+            zf.writestr(
+                "word/header1.xml",
+                f'<w:hdr xmlns:w="{w}"><w:p><w:r><w:t>{hdr_txt}</w:t></w:r></w:p></w:hdr>',
+            )
+
+    bad_docx = tmp_path / "bad_hdr.docx"
+    _make_docx(bad_docx, "Complete body text with calculations.", "Project No: [INSERT PROJECT NO]")
+    f_bdx = verifier.audit_local_file(bad_docx)
+    assert not f_bdx.ok and "header1.xml:[INSERT PROJECT NO]" in " ".join(f_bdx.errors), f_bdx.errors
+
+    good_docx = tmp_path / "good_hdr.docx"
+    _make_docx(good_docx, "Complete body text with calculations.", "Project No: PRJ-2026-01")
+    assert verifier.audit_local_file(good_docx).ok
+
+    # 4. Corrupt PDF inside ZIP (starts with %PDF- but unreadable!) vs clean PDF
+    import pymupdf
+
+    good_pdf_bytes = None
+    doc = pymupdf.open()
+    pg = doc.new_page()
+    pg.insert_text((72, 72), "Verified Engineering Summary")
+    good_pdf_bytes = doc.tobytes()
+    doc.close()
+
+    bad_zip = tmp_path / "bad_pkg.zip"
+    with zipfile.ZipFile(bad_zip, "w") as zf:
+        zf.writestr("report.pdf", b"%PDF-1.7\ncorrupt-truncated-garbage")
+        zf.writestr("basis.md", bad_md.read_bytes())
+        zf.writestr("params.json", nan_json.read_bytes())
+        zf.writestr("memo.docx", bad_docx.read_bytes())
+    f_bzip = verifier.audit_local_file(bad_zip)
+    assert not f_bzip.ok
+    bz_err = " || ".join(f_bzip.errors)
+    assert "pdf failed to open" in bz_err, bz_err
+    assert "invalid fenced ```json" in bz_err, bz_err
+    assert "non-RFC-8259 JSON constant" in bz_err, bz_err
+    assert "header1.xml:[INSERT PROJECT NO]" in bz_err, bz_err
+
+    good_zip = tmp_path / "good_pkg.zip"
+    with zipfile.ZipFile(good_zip, "w") as zf:
+        zf.writestr("report.pdf", good_pdf_bytes)
+        zf.writestr("basis.md", good_md.read_bytes())
+        zf.writestr("params.json", ok_json.read_bytes())
+        zf.writestr("memo.docx", good_docx.read_bytes())
+    f_gzip = verifier.audit_local_file(good_zip)
+    assert f_gzip.ok, f_gzip.errors
+
+    # 5. IFC validation formatter preserves offending instance & Value even with giant 5KB EXPRESS <select> dump
+    giant_select = " | ".join(f"<type IfcDummyMeasure{i}: <real>>" for i in range(150))
+    fake_stmt = {
+        "level": "error",
+        "type": "schema",
+        "attribute": "NominalValue",
+        "instance": "#1730=IfcPropertySingleValue('StrengthPsi',$,IfcReal(5000),$)",
+        "message": f"With attribute:\n    <attribute NominalValue?: <select IfcValue: ({giant_select})>>\nValue:\n    IfcReal(5000)\nNot valid\n",
+    }
+    fmt = verifier._format_ifc_validation_statements([fake_stmt], max_rules=4, max_chars=300)
+    assert len(fmt) == 1
+    assert "#1730=IfcPropertySingleValue" in fmt[0], fmt[0]
+    assert "NominalValue?" in fmt[0] and "IfcReal(5000)" in fmt[0] and "Not valid" in fmt[0], fmt[0]
+
+    # 6. Container audit script parity across bad_zip & good_zip
+    cmd = verifier.build_container_audit_script([str(bad_zip), str(good_zip)])
+    py_src = json.loads(cmd.split(" python3 -c ", 1)[1])
+    c_script = tmp_path / "_run_fmt_v215.py"
+    c_script.write_text(py_src, encoding="utf-8")
+    env = dict(os.environ)
+    env.pop("PYTHONHOME", None)
+    env.pop("PYTHONPATH", None)
+    env["PLE_AUDIT_PATHS"] = json.dumps([str(bad_zip), str(good_zip)])
+    proc = subprocess.run([sys.executable, str(c_script)], env=env, capture_output=True, text=True, timeout=30)
+    assert proc.returncode == 0, proc.stderr
+    c_data = json.loads(proc.stdout.strip().splitlines()[-1])
+    assert c_data["findings"][0]["ok"] is False
+    c_err = " || ".join(c_data["findings"][0]["errors"])
+    assert "pdf failed to open" in c_err and "invalid fenced ```json" in c_err and "non-RFC-8259" in c_err
+    assert c_data["findings"][1]["ok"] is True
+
+
+def test_v215_zero_benchmark_hardcoding_all_29_tasks() -> None:
+    """Integrity regression test (v2.15): enforces 0 benchmark task IDs or task-specific deliverable filenames in verifier.py, harness_v1.py, and local_runner.py."""
+    import yaml
+
+    prod_files = {
+        name: (ROOT / name).read_text(encoding="utf-8")
+        for name in ("verifier.py", "harness_v1.py", "local_runner.py")
+    }
+    forbidden_tokens: set[str] = {
+        "fire-test-validation-memo",
+        "landscape-sheet-revision",
+        "mv-conveyance-study",
+        "fill-compaction-acceptance",
+        "conveyance_study.xlsx",
+        "Fill_Placement_Records",
+        "NDDC-A2_Federated_Model",
+        "Thelbridge_",
+        "Bramwick_",
+        "Callaway_",
+        "CFDME-2025",
+        "wire_schedule",
+        "calc_book",
+        "constraint_register",
+    }
+    dev_yaml = ROOT / "upstream-ple" / "eval" / "dev_set.yaml"
+    if dev_yaml.is_file():
+        raw = yaml.safe_load(dev_yaml.read_text(encoding="utf-8")) or {}
+        for t in raw.get("tasks") or []:
+            if isinstance(t, dict) and t.get("id"):
+                forbidden_tokens.add(str(t["id"]))
+
+    assert len(forbidden_tokens) >= 29
+    for fname, src in prod_files.items():
+        for tok in sorted(forbidden_tokens):
+            assert tok not in src, f"Benchmark token {tok!r} leaked into {fname}"
 
 
 

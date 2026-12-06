@@ -1115,7 +1115,8 @@ async def run_container_prefinish_audit(
     if contract.required_files:
         await sync_mirrored_deliverables(session, contract)
     audit_paths: list[str] = list(contract.required_files)
-    if not audit_paths and initial_snapshot is not None:
+    audit_dirs: list[str] = list(contract.required_dirs)
+    if not audit_paths and not audit_dirs and initial_snapshot is not None:
         diff_cmd = verifier.build_container_diff_script(session.workdir, initial_snapshot)
         try:
             dres = await session.exec(diff_cmd, timeout_sec=45)
@@ -1133,17 +1134,20 @@ async def run_container_prefinish_audit(
                     str(c["path"])
                     for c in changed
                     if str(c["path"]).lower().endswith(
-                        (".zip", ".xlsx", ".docx", ".pdf", ".ifc", ".dxf", ".csv", ".py", ".json")
+                        (".zip", ".xlsx", ".docx", ".pdf", ".ifc", ".dxf", ".csv", ".py", ".json", ".md")
                     )
                 ][:20]
         except Exception as exc:
             await session.log(f"workspace diff skipped: {exc}")
 
-    if not audit_paths:
+    if not audit_paths and not audit_dirs:
         return True, "No explicit deliverable file issues detected (diff/MCP activity confirmed)."
 
     cmd = verifier.build_container_audit_script(
-        audit_paths, xlsx_templates=xlsx_templates
+        audit_paths,
+        required_dirs=audit_dirs or None,
+        xlsx_templates=xlsx_templates,
+        initial_snapshot=initial_snapshot if audit_dirs else None,
     )
     try:
         res = await session.exec(cmd, timeout_sec=60)
@@ -1795,7 +1799,7 @@ class PLEForgeHarness:
                     not wrap_up
                     and enable_prefinish
                     and contract is not None
-                    and (contract.required_files or initial_snapshot is not None)
+                    and (contract.required_files or contract.required_dirs or initial_snapshot is not None)
                     and prefinish_repairs < MAX_PREFINISH_REPAIRS
                 ):
                     ok, report = await run_container_prefinish_audit(
@@ -2175,7 +2179,7 @@ class PLEForgeHarness:
             else ""
         )
         await session.log(
-            f"PLE-Forge v2.14 finished: calls={self.total_calls} "
+            f"PLE-Forge v2.15 finished: calls={self.total_calls} "
             f"cache_hit={cache_pct:.1f}% est_cost_usd=${self.total_cost_usd:.4f}{models_clause}"
         )
         return summary or session.final_message
