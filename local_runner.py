@@ -304,7 +304,25 @@ def _handle_request(
                 }
             # Support `PLE_AUDIT_PATHS=... python3 -c ...` cross-platform on Windows too!
             if "PLE_AUDIT_PATHS=" in cmd and "python3 -c" in cmd:
-                # Extract paths and run verifier.audit_local_deliverables mapped to sandbox
+                # Extract optional template baselines and paths, then run verifier.audit_local_deliverables mapped to sandbox
+                mapped_tpls: list[dict[str, Any]] | None = None
+                if "PLE_XLSX_TEMPLATES=" in cmd:
+                    raw_t = cmd.split("PLE_XLSX_TEMPLATES=", 1)[1].split(" PLE_AUDIT_PATHS=", 1)[0]
+                    parsed_t = json.loads(json.loads(raw_t))
+                    mapped_tpls = []
+                    for item_t in parsed_t:
+                        if not isinstance(item_t, dict) or not item_t.get("sheets"):
+                            continue
+                        tp = str(item_t.get("path") or "")
+                        try:
+                            mp_t = str(
+                                _resolve_sandbox_path(
+                                    tp, sandbox_dir, workdir, tmp_dir=tmp_dir, path_aliases=path_aliases
+                                )
+                            )
+                        except ValueError:
+                            mp_t = tp
+                        mapped_tpls.append({**item_t, "path": mp_t})
                 m = cmd.split("PLE_AUDIT_PATHS=", 1)[1].split(" python3 -c", 1)[0]
                 raw_paths = json.loads(json.loads(m))
                 mapped = [
@@ -315,7 +333,7 @@ def _handle_request(
                     )
                     for p in raw_paths
                 ]
-                rep = verifier.audit_local_deliverables(mapped)
+                rep = verifier.audit_local_deliverables(mapped, template_baselines=mapped_tpls)
                 findings_out = []
                 for orig, mp, f in zip(raw_paths, mapped, rep.findings):
                     errs = list(f.errors)
@@ -459,17 +477,24 @@ def _handle_request(
                             pass
                     elif low_s == ".xlsx" and len(xlsx_sheets) < 25 and 0 < st.st_size <= 25 * 1024 * 1024:
                         try:
-                            with zipfile.ZipFile(p, "r") as zf:
-                                if "xl/workbook.xml" in zf.namelist():
-                                    xroot = ET.fromstring(zf.read("xl/workbook.xml"))
-                                    names = [
-                                        el.attrib.get("name", "")
-                                        for el in xroot.iter()
-                                        if el.tag.endswith("}sheet") or el.tag == "sheet"
-                                    ]
-                                    names = [n for n in names if n]
-                                    if names:
-                                        xlsx_sheets.append({"path": posix_p, "sheets": names[:25]})
+                            meta_x = verifier._read_xlsx_template_meta(p) if verifier._is_template_xlsx_path(posix_p) else None
+                            if meta_x is not None:
+                                entry_x = {"path": posix_p, "sheets": meta_x["sheets"][:25]}
+                                if meta_x.get("headers"):
+                                    entry_x["headers"] = meta_x["headers"]
+                                xlsx_sheets.append(entry_x)
+                            else:
+                                with zipfile.ZipFile(p, "r") as zf:
+                                    if "xl/workbook.xml" in zf.namelist():
+                                        xroot = ET.fromstring(zf.read("xl/workbook.xml"))
+                                        names = [
+                                            el.attrib.get("name", "")
+                                            for el in xroot.iter()
+                                            if el.tag.endswith("}sheet") or el.tag == "sheet"
+                                        ]
+                                        names = [n for n in names if n]
+                                        if names:
+                                            xlsx_sheets.append({"path": posix_p, "sheets": names[:25]})
                         except Exception:
                             pass
                     elif low_s == ".dxf" and ezdxf_mod is not None and len(dxf_index) < 20 and 0 < st.st_size <= 15 * 1024 * 1024:

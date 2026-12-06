@@ -3301,6 +3301,450 @@ def test_v212_tight_budget_phase_reserve_and_margin_discipline() -> None:
         assert forbidden not in harness_v1.VERIFIER_SYSTEM
 
 
+# ---------------------------------------------------------------------------
+# v2.13 Regression Tests: General-Purpose Cross-Category IFC4 2D/3D Clash
+# Audit & Tabular Template-Integrity / Uniform-Dummy-Column Audit
+# ---------------------------------------------------------------------------
+
+
+def test_v213_ifc4_cross_category_circulation_overlap_and_mep_3d_clash_audit(
+    tmp_path: pathlib.Path,
+) -> None:
+    """Regression test (v2.13): detects cross-category civil/circulation vs building 2D overlaps, 3D MEP/structural hard clashes (excluding connected/space/covering pairs, capped to top-10), and forwards warnings to Stage 4."""
+    ifcopenshell = pytest.importorskip("ifcopenshell")
+
+    def _new_base_model():
+        m = ifcopenshell.file(schema="IFC4")
+        u_len = m.createIfcSIUnit(None, "LENGTHUNIT", None, "METRE")
+        units = m.createIfcUnitAssignment([u_len])
+        o3 = m.createIfcCartesianPoint((0.0, 0.0, 0.0))
+        dz = m.createIfcDirection((0.0, 0.0, 1.0))
+        dx = m.createIfcDirection((1.0, 0.0, 0.0))
+        ax0 = m.createIfcAxis2Placement3D(o3, dz, dx)
+        ctx = m.createIfcGeometricRepresentationContext(None, "Model", 3, 1e-5, ax0)
+        proj = m.createIfcProject(ifcopenshell.guid.new(), None, "CoordProj", None, None, None, None, [ctx], units)
+        lp_site = m.createIfcLocalPlacement(None, ax0)
+        site = m.createIfcSite(ifcopenshell.guid.new(), None, "SiteRoot", None, None, lp_site)
+        m.createIfcRelAggregates(ifcopenshell.guid.new(), None, None, None, proj, [site])
+        return m, ctx, lp_site, site, dz, dx
+
+    def _make_box_shape(m, ctx, dz, dx, x0: float, y0: float, z0: float, x1: float, y1: float, z1: float):
+        pts = [
+            m.createIfcCartesianPoint((x0, y0)),
+            m.createIfcCartesianPoint((x1, y0)),
+            m.createIfcCartesianPoint((x1, y1)),
+            m.createIfcCartesianPoint((x0, y1)),
+            m.createIfcCartesianPoint((x0, y0)),
+        ]
+        prof = m.createIfcArbitraryClosedProfileDef("AREA", None, m.createIfcPolyline(pts))
+        pos = m.createIfcAxis2Placement3D(m.createIfcCartesianPoint((0.0, 0.0, z0)), dz, dx)
+        solid = m.createIfcExtrudedAreaSolid(prof, pos, dz, z1 - z0)
+        srep = m.createIfcShapeRepresentation(ctx, "Body", "SweptSolid", [solid])
+        return m.createIfcProductDefinitionShape(None, None, [srep])
+
+    # --- Part A: Cross-category civil circulation vs building 2D footprint overlaps ---
+    m_site, ctx_s, lp_s, site_s, dz_s, dx_s = _new_base_model()
+    b_a = m_site.createIfcBuilding(
+        ifcopenshell.guid.new(), None, "HallAlpha", None, None, lp_s,
+        _make_box_shape(m_site, ctx_s, dz_s, dx_s, 0.0, 0.0, 0.0, 30.0, 20.0, 6.0),
+    )
+    b_b = m_site.createIfcBuilding(
+        ifcopenshell.guid.new(), None, "PlantBeta", None, None, lp_s,
+        _make_box_shape(m_site, ctx_s, dz_s, dx_s, 45.0, 0.0, 0.0, 70.0, 20.0, 6.0),
+    )
+    m_site.createIfcRelAggregates(ifcopenshell.guid.new(), None, None, None, site_s, [b_a, b_b])
+
+    # Civil road solid crossing BOTH HallAlpha (5x6 = 30 m2) and PlantBeta (5x6 = 30 m2)
+    road_civ = m_site.createIfcCivilElement(
+        ifcopenshell.guid.new(), None, "AccessRoad1", None, "Road", lp_s,
+        _make_box_shape(m_site, ctx_s, dz_s, dx_s, 25.0, 5.0, 0.0, 50.0, 11.0, 0.2),
+    )
+    # Clear pavement proxy north of both buildings (0 overlap)
+    clear_pad = m_site.createIfcBuildingElementProxy(
+        ifcopenshell.guid.new(), None, "NorthDrive", None, "Pavement", lp_s,
+        _make_box_shape(m_site, ctx_s, dz_s, dx_s, 0.0, 25.0, 0.0, 70.0, 31.0, 0.2),
+    )
+    m_site.createIfcRelContainedInSpatialStructure(
+        ifcopenshell.guid.new(), None, None, None, [road_civ, clear_pad], site_s
+    )
+    # Site PropertySet JSON corridor crossing HallAlpha (width 4m, y in [0..10] -> 40 m2) + zero-width cable (ignored)
+    corridor_payload = json.dumps({
+        "routes": [
+            {"id": "ServiceLane", "type": "road", "width_m": 4.0, "geom": [[10.0, -5.0], [10.0, 10.0]]},
+            {"id": "UtilityFeed", "type": "cable", "width_m": 0.0, "geom": [[15.0, -5.0], [15.0, 10.0]]},
+        ]
+    })
+    prop = m_site.createIfcPropertySingleValue("routes_json", None, m_site.create_entity("IfcText", corridor_payload), None)
+    pset = m_site.createIfcPropertySet(ifcopenshell.guid.new(), None, "SiteRoutes", None, [prop])
+    m_site.createIfcRelDefinesByProperties(ifcopenshell.guid.new(), None, None, None, [site_s], pset)
+
+    site_ifc = tmp_path / "site_cross.ifc"
+    m_site.write(str(site_ifc))
+
+    f_site = verifier.audit_local_file(site_ifc)
+    assert f_site.ok, f_site.errors
+    sp_s = f_site.details["ifc_spatial"]
+    assert sp_s["family_counts"]["building"] == 2
+    assert sp_s["family_counts"]["civil_circulation"] == 3
+    cov_pairs = {(c["a"], c["b"]): c["area_m2"] for c in sp_s["cross_category_overlaps"]}
+    assert cov_pairs[("ServiceLane", "HallAlpha")] == pytest.approx(40.0, abs=0.5)
+    assert cov_pairs[("AccessRoad1", "HallAlpha")] == pytest.approx(30.0, abs=0.5)
+    assert cov_pairs[("AccessRoad1", "PlantBeta")] == pytest.approx(30.0, abs=0.5)
+    assert all(a != "NorthDrive" and a != "UtilityFeed" for a, _ in cov_pairs)
+    assert any("cross-category 2D overlap" in w for w in f_site.warnings)
+
+    # --- Part B: 3D MEP / structural hard clashes, exclusions, top-10 cap & Stage-4 forwarding ---
+    m_mep, ctx_m, lp_m, site_m, dz_m, dx_m = _new_base_model()
+    bldg_m = m_mep.createIfcBuilding(ifcopenshell.guid.new(), None, "MainBlock", None, None, lp_m)
+    storey_m = m_mep.createIfcBuildingStorey(ifcopenshell.guid.new(), None, "L1", None, None, lp_m)
+    m_mep.createIfcRelAggregates(ifcopenshell.guid.new(), None, None, None, site_m, [bldg_m])
+    m_mep.createIfcRelAggregates(ifcopenshell.guid.new(), None, None, None, bldg_m, [storey_m])
+
+    # Enclosing IfcSpace & raised-floor IfcCovering (must NOT trigger false clashes!)
+    room_space = m_mep.createIfcSpace(
+        ifcopenshell.guid.new(), None, "Room1", None, None, lp_m,
+        _make_box_shape(m_mep, ctx_m, dz_m, dx_m, 0.0, 0.0, 0.0, 20.0, 20.0, 5.0),
+    )
+    floor_cov = m_mep.createIfcCovering(
+        ifcopenshell.guid.new(), None, "FloorDeck", None, None, lp_m,
+        _make_box_shape(m_mep, ctx_m, dz_m, dx_m, 0.0, 0.0, 0.0, 20.0, 20.0, 0.1),
+    )
+    # Real clash 1: Pipe through structural Column
+    col1 = m_mep.createIfcColumn(
+        ifcopenshell.guid.new(), None, "ColA", None, None, lp_m,
+        _make_box_shape(m_mep, ctx_m, dz_m, dx_m, 4.0, 4.0, 0.0, 4.5, 4.5, 4.0),
+    )
+    pipe1 = m_mep.createIfcPipeSegment(
+        ifcopenshell.guid.new(), None, "PipeMain", None, None, lp_m,
+        _make_box_shape(m_mep, ctx_m, dz_m, dx_m, 0.0, 4.1, 2.5, 10.0, 4.4, 2.8),
+    )
+    # Real clash 2: Duct intersecting PipeMain
+    duct1 = m_mep.createIfcDuctSegment(
+        ifcopenshell.guid.new(), None, "DuctSupply", None, None, lp_m,
+        _make_box_shape(m_mep, ctx_m, dz_m, dx_m, 2.0, 2.0, 2.4, 2.6, 6.0, 2.9),
+    )
+    # Vertical riser piercing floor covering only (must NOT clash)
+    riser_ok = m_mep.createIfcPipeSegment(
+        ifcopenshell.guid.new(), None, "RiserClear", None, None, lp_m,
+        _make_box_shape(m_mep, ctx_m, dz_m, dx_m, 15.0, 15.0, 0.0, 15.2, 15.2, 3.0),
+    )
+    # Explicitly connected pipe + fitting pair (must NOT clash via IfcRelConnectsElements)
+    pipe_conn = m_mep.createIfcPipeSegment(
+        ifcopenshell.guid.new(), None, "PipeConn", None, None, lp_m,
+        _make_box_shape(m_mep, ctx_m, dz_m, dx_m, 0.0, 12.0, 3.0, 5.0, 12.2, 3.2),
+    )
+    fit_conn = m_mep.createIfcPipeFitting(
+        ifcopenshell.guid.new(), None, "ElbowConn", None, None, lp_m,
+        _make_box_shape(m_mep, ctx_m, dz_m, dx_m, 4.95, 11.95, 2.95, 5.25, 12.25, 3.25),
+    )
+    m_mep.createIfcRelConnectsElements(
+        ifcopenshell.guid.new(), None, None, None, None, pipe_conn, fit_conn
+    )
+    # Add 10 extra pipes clashing through a second column to test top-10 cap
+    col2 = m_mep.createIfcColumn(
+        ifcopenshell.guid.new(), None, "ColB", None, None, lp_m,
+        _make_box_shape(m_mep, ctx_m, dz_m, dx_m, 10.0, 8.0, 0.0, 10.6, 14.0, 4.0),
+    )
+    extra_pipes = [
+        m_mep.createIfcPipeSegment(
+            ifcopenshell.guid.new(), None, f"BranchP{k}", None, None, lp_m,
+            _make_box_shape(m_mep, ctx_m, dz_m, dx_m, 9.0, 8.2 + k * 0.45, 1.0, 12.0, 8.4 + k * 0.45, 1.2),
+        )
+        for k in range(10)
+    ]
+    m_mep.createIfcRelContainedInSpatialStructure(
+        ifcopenshell.guid.new(), None, None, None,
+        [room_space, floor_cov, col1, pipe1, duct1, riser_ok, pipe_conn, fit_conn, col2, *extra_pipes],
+        storey_m,
+    )
+
+    out_dir = tmp_path / "submission"
+    out_dir.mkdir()
+    mep_ifc = out_dir / "model.ifc"
+    m_mep.write(str(mep_ifc))
+
+    f_mep = verifier.audit_local_file(mep_ifc)
+    assert f_mep.ok, f_mep.errors
+    sp_m = f_mep.details["ifc_spatial"]
+    assert sp_m["clash_3d_count"] == 12  # PipeMain<->ColA, PipeMain<->DuctSupply, 10 BranchP*<->ColB
+    assert len(sp_m["clashes_3d"]) == 10  # Compact top-10 cap enforced
+    all_names_clashed = {c["a"] for c in sp_m["clashes_3d"]} | {c["b"] for c in sp_m["clashes_3d"]}
+    assert "PipeMain" in all_names_clashed and "ColA" in all_names_clashed and "DuctSupply" in all_names_clashed
+    assert "Room1" not in all_names_clashed and "FloorDeck" not in all_names_clashed
+    assert "PipeConn" not in all_names_clashed and "ElbowConn" not in all_names_clashed and "RiserClear" not in all_names_clashed
+
+    # Verify container-side script runs cleanly and produces identical results
+    import os
+    import subprocess
+
+    cmd = verifier.build_container_audit_script([str(site_ifc), str(mep_ifc)])
+    py_src = json.loads(cmd.split(" python3 -c ", 1)[1])
+    c_script = tmp_path / "_run_audit.py"
+    c_script.write_text(py_src, encoding="utf-8")
+    env = dict(os.environ)
+    env.pop("PYTHONHOME", None)
+    env.pop("PYTHONPATH", None)
+    env["PLE_AUDIT_PATHS"] = json.dumps([str(site_ifc), str(mep_ifc)])
+    proc = subprocess.run([sys.executable, str(c_script)], env=env, capture_output=True, text=True, timeout=60)
+    assert proc.returncode == 0, proc.stderr
+    c_data = json.loads(proc.stdout.strip().splitlines()[-1])
+    assert c_data["passed"] is True
+    assert c_data["findings"][0]["details"]["ifc_spatial"]["cross_category_overlap_count"] == 3
+    assert c_data["findings"][1]["details"]["ifc_spatial"]["clash_3d_count"] == 12
+    assert len(c_data["findings"][1]["details"]["ifc_spatial"]["clashes_3d"]) == 10
+
+    # Verify Stage-4 Cold Verifier receives the 3D clash summary + WARN lines and logs v2.13 banner
+    llm = ScriptedLLM(
+        [
+            harness_v1.ModelReply(
+                message={"role": "assistant", "content": "Wrote /app/submission/model.ifc."},
+                finish_reason="stop",
+                input_tokens=200,
+                output_tokens=20,
+            ),
+            harness_v1.ModelReply(
+                message={"role": "assistant", "content": "PASS"},
+                finish_reason="stop",
+                input_tokens=300,
+                output_tokens=5,
+            ),
+        ]
+    )
+    sim = asyncio.run(
+        local_runner.run_local_protocol_session(
+            instruction="Write your IFC4 model to `/app/submission/model.ifc`.",
+            sandbox_dir=tmp_path,
+            workdir="/app",
+            llm_client=llm,
+            config=harness_v1.HarnessConfig(
+                model_name="gemini-4-neon",
+                enable_workspace_probe=False,
+                enable_prefinish_gate=True,
+                max_verify_rounds=1,
+            ),
+        )
+    )
+    assert sim.error_message is None
+    v_prompt = llm.seen_messages[1][1]["content"]
+    assert "3D hard clashes (12, showing top 10)" in v_prompt
+    assert "WARN: ifc 3D hard clash" in v_prompt
+    assert any("PLE-Forge v2.13 finished:" in lg for lg in sim.logs)
+
+
+def test_v213_xlsx_template_sheet_integrity_and_uniform_dummy_column_audit(
+    tmp_path: pathlib.Path,
+) -> None:
+    """Regression test (v2.13): blocks dropped template worksheets (loose overwrite & inside ZIP), flags blank default sheets and uniform constant placeholder columns, and keeps valid schedules warning-free."""
+    openpyxl = pytest.importorskip("openpyxl")
+
+    # Create starter template under templates/
+    tpl_dir = tmp_path / "templates"
+    tpl_dir.mkdir()
+    tpl_path = tpl_dir / "design_schedule_template.xlsx"
+    wb_tpl = openpyxl.Workbook()
+    ws0 = wb_tpl.active
+    ws0.title = "Summary"
+    ws0.append(["item", "value", "units"])
+    ws1 = wb_tpl.create_sheet("Members")
+    ws1.append(["member_id", "demand_kn", "capacity_kn", "ratio"])
+    ws2 = wb_tpl.create_sheet("Deflections")
+    ws2.append(["case_id", "zone", "deflection_mm"])
+    ws3 = wb_tpl.create_sheet("CatalogCheck")
+    ws3.append(["item_id", "length_m", "area_m2", "elevation_m", "surcharge_kn"])
+    wb_tpl.save(tpl_path)
+
+    # Case 1: ZIP deliverable drops required template sheet 'Deflections' and leaves blank default 'Sheet'
+    out_dir = tmp_path / "output"
+    out_dir.mkdir()
+    bad_xlsx = tmp_path / "bad_design_schedule.xlsx"
+    wb_bad = openpyxl.Workbook()  # leaves blank default 'Sheet'!
+    w_s = wb_bad.create_sheet("Summary")
+    w_s.append(["item", "value", "units"])
+    w_s.append(["Total", 100.0, "kN"])
+    w_m = wb_bad.create_sheet("Members")
+    w_m.append(["member_id", "demand_kn", "capacity_kn", "ratio"])
+    w_m.append(["M1", 50.0, 100.0, 0.5])
+    wb_bad.save(bad_xlsx)
+
+    bad_zip = out_dir / "submission_missing.zip"
+    with zipfile.ZipFile(bad_zip, "w") as zf:
+        zf.write(bad_xlsx, arcname="design_schedule.xlsx")
+
+    f_bad = verifier.audit_local_file(bad_zip)
+    assert not f_bad.ok
+    assert any("missing 2 required template sheet(s)" in e and "Deflections" in e for e in f_bad.errors), f_bad.errors
+    assert any("blank extra/default sheet(s)" in w and "Sheet" in w for w in f_bad.warnings), f_bad.warnings
+
+    # Case 2: All template sheets preserved, but Members has 2 constant numeric columns & Deflections has 1/1 constant numeric col,
+    # while CatalogCheck (1 constant elevation + 1 all-zero surcharge + 2 varying columns) MUST produce ZERO warnings!
+    unif_xlsx = tmp_path / "unif_design_schedule.xlsx"
+    wb_u = openpyxl.load_workbook(tpl_path)
+    wb_u["Summary"].append(["Total", 250.0, "kN"])
+    for k in range(1, 8):
+        wb_u["Members"].append([f"M{k}", 120.0, 240.0, 0.5])  # 3 uniform non-zero numeric cols across 7 rows!
+    for k in range(1, 13):
+        wb_u["Deflections"].append([f"C{k}", f"Z{k}", 6.5])  # sole numeric col constant across 12 rows!
+    for k in range(1, 9):
+        wb_u["CatalogCheck"].append([f"I{k}", 2.0 + k, 10.0 + k * 1.5, 12.0, 0.0])  # legitimate varying + constant elevation + zero surcharge
+    wb_u.save(unif_xlsx)
+
+    unif_zip = out_dir / "submission.zip"
+    with zipfile.ZipFile(unif_zip, "w") as zf:
+        zf.write(unif_xlsx, arcname="design_schedule.xlsx")
+
+    f_u = verifier.audit_local_file(unif_zip)
+    assert f_u.ok, f_u.errors
+    assert any("sheet 'Members'" in w and "uniform constant numeric column" in w for w in f_u.warnings), f_u.warnings
+    assert any("sheet 'Deflections'" in w and "uniform constant numeric column" in w for w in f_u.warnings), f_u.warnings
+    assert not any("sheet 'CatalogCheck'" in w for w in f_u.warnings), f_u.warnings
+
+    # Case 3: End-to-end Turn-0 workspace probe -> Stage-3 blocks overwritten dropped-sheet workbook,
+    # then Stage-4 Cold Verifier receives uniform-column advisory warnings!
+    sb = tmp_path / "e2e_sb"
+    (sb / "templates").mkdir(parents=True)
+    (sb / "output").mkdir(parents=True)
+    wb_tpl.save(sb / "templates" / "design_schedule_template.xlsx")
+    # Put bad_zip initially? No, have solver write bad_zip on Turn 1, then fix to unif_zip on Turn 2!
+    import shutil
+
+    shutil.copyfile(bad_zip, sb / "output" / "submission.zip")
+    # Touch mtime? Wait: submission.zip doesn't exist before Turn 1 so it's not an unmodified stub
+    (sb / "output" / "submission.zip").unlink()
+
+    llm = ScriptedLLM(
+        [
+            # Turn 1: Solver writes submission.zip with dropped template sheets
+            harness_v1.ModelReply(
+                message={
+                    "role": "assistant",
+                    "content": None,
+                    "tool_calls": [
+                        {
+                            "id": "tc_bad_zip",
+                            "type": "function",
+                            "function": {
+                                "name": "bash",
+                                "arguments": json.dumps(
+                                    {
+                                        "command": (
+                                            "python3 -c \"import openpyxl, zipfile; "
+                                            "wb=openpyxl.Workbook(); ws=wb.create_sheet('Summary'); ws.append(['item','value']); ws.append(['A',1]); "
+                                            "wb.save('/tmp/s.xlsx'); z=zipfile.ZipFile('/app/output/submission.zip','w'); z.write('/tmp/s.xlsx','design_schedule.xlsx'); z.close()\""
+                                        )
+                                    }
+                                ),
+                            },
+                        }
+                    ],
+                },
+                finish_reason="tool_calls",
+                input_tokens=300,
+                output_tokens=40,
+            ),
+            # Turn 2: Premature finish -> Stage-3 Pre-Finish Gate MUST BLOCK due to missing template sheets!
+            harness_v1.ModelReply(
+                message={"role": "assistant", "content": "Finished /app/output/submission.zip."},
+                finish_reason="stop",
+                input_tokens=400,
+                output_tokens=20,
+            ),
+            # Turn 3: Solver fixes sheets (using unif_zip fixture copied in)
+            harness_v1.ModelReply(
+                message={
+                    "role": "assistant",
+                    "content": None,
+                    "tool_calls": [
+                        {
+                            "id": "tc_fix_zip",
+                            "type": "function",
+                            "function": {
+                                "name": "bash",
+                                "arguments": json.dumps(
+                                    {
+                                        "command": (
+                                            "python3 -c \"import openpyxl, zipfile; "
+                                            "wb=openpyxl.load_workbook('/app/templates/design_schedule_template.xlsx'); "
+                                            "wb['Summary'].append(['Total',250,'kN']); "
+                                            "[wb['Members'].append([f'M{k}',120.0,240.0,0.5]) for k in range(1,8)]; "
+                                            "[wb['Deflections'].append([f'C{k}',f'Z{k}',6.5]) for k in range(1,13)]; "
+                                            "wb['CatalogCheck'].append(['I1',3.0,11.5,12.0,0.0]); "
+                                            "wb.save('/tmp/fixed.xlsx'); z=zipfile.ZipFile('/app/output/submission.zip','w'); z.write('/tmp/fixed.xlsx','design_schedule.xlsx'); z.close()\""
+                                        )
+                                    }
+                                ),
+                            },
+                        }
+                    ],
+                },
+                finish_reason="tool_calls",
+                input_tokens=500,
+                output_tokens=50,
+            ),
+            # Turn 4: Solver finishes cleanly -> Stage-3 PASS -> Stage-4 Cold Verifier receives uniform-column WARN!
+            harness_v1.ModelReply(
+                message={"role": "assistant", "content": "Repaired template sheets in /app/output/submission.zip."},
+                finish_reason="stop",
+                input_tokens=600,
+                output_tokens=20,
+            ),
+            # Turn 5: Cold Verifier returns PASS
+            harness_v1.ModelReply(
+                message={"role": "assistant", "content": "PASS"},
+                finish_reason="stop",
+                input_tokens=400,
+                output_tokens=5,
+            ),
+        ]
+    )
+    sim = asyncio.run(
+        local_runner.run_local_protocol_session(
+            instruction="Populate the template workbook and save archive to `/app/output/submission.zip`.",
+            sandbox_dir=sb,
+            workdir="/app",
+            llm_client=llm,
+            config=harness_v1.HarnessConfig(
+                model_name="gemini-4-neon",
+                enable_workspace_probe=True,
+                enable_prefinish_gate=True,
+                max_verify_rounds=1,
+            ),
+        )
+    )
+    assert sim.error_message is None
+    # Confirm Turn 3 (after Turn 2 finish attempt) received PRE-FINISH VERIFIER BLOCKED COMPLETION for missing template sheets
+    assert any(
+        "PRE-FINISH VERIFIER BLOCKED COMPLETION" in str(m.get("content", ""))
+        and "missing" in str(m.get("content", ""))
+        and "template sheet" in str(m.get("content", ""))
+        for m in llm.seen_messages[2]
+    )
+    # Confirm Stage-4 Cold Verifier received uniform-column WARN lines
+    verifier_prompt = llm.seen_messages[4][1]["content"]
+    assert "WARN:" in verifier_prompt
+    assert "suspiciously uniform constant numeric column" in verifier_prompt
+
+    # Strict fair-play check: ZERO benchmark-specific strings in verifier.py or harness_v1.py
+    v_src = (ROOT / "verifier.py").read_text(encoding="utf-8")
+    h_src = (ROOT / "harness_v1.py").read_text(encoding="utf-8")
+    for forbidden in (
+        "DCBim",
+        "DCD_Networks",
+        "ShearWalls",
+        "DeckZones",
+        "ChordSchedule",
+        "data-center-site-model",
+        "wind-diaphragm-shear",
+        "data-hall-mep-routing",
+        "lv-cable-sizing",
+        "p6_002",
+        "DH_P1",
+        "RD_S1",
+    ):
+        assert forbidden not in v_src, f"Benchmark string leaked into verifier.py: {forbidden}"
+        assert forbidden not in h_src, f"Benchmark string leaked into harness_v1.py: {forbidden}"
+
+
+
 
 
 

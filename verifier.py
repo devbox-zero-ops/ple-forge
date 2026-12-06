@@ -25,6 +25,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import xml.etree.ElementTree as ET
 import zipfile
 from typing import Any
@@ -124,6 +125,81 @@ _OPTIONAL_CONTEXT_RE = re.compile(
 )
 
 _CSV_NONFINITE_RE = re.compile(r"^\s*(?:nan|[+-]?inf(?:inity)?)\s*$", re.I)
+
+_XLSX_TEMPLATE_DIR_RE = re.compile(r"(?:^|[\\/])(?:templates?|starters?|forms?)(?:[\\/]|$)", re.I)
+_XLSX_TEMPLATE_NAME_RE = re.compile(r"(?:^|[_\-\s])(template|blank|starter|form)(?:[_\-\s]|$)", re.I)
+_XLSX_ID_COL_RE = re.compile(
+    r"^(?:id|no|num|number|index|idx|row|seq|phase|year|rev|revision|code|flag|status|"
+    r"type|class|tier|level|grade|item|line|sheet|zone|mark|tag)$"
+    r"|(?:^|_)(?:id|no|idx|code|flag|phase|year|rev|num)$",
+    re.I,
+)
+_XLSX_DEFAULT_BLANK_SHEETS = frozenset({"sheet", "sheet1"})
+
+_IFC_CIRCULATION_HINT_RE = re.compile(
+    r"(?:^|[^a-z])(road|roadway|pavement|corridor|driveway|lane|walkway|sidewalk|"
+    r"apron|parking|circulation|pad|haul|pathway|access[_\s-]?way|fire[_\s-]?lane)(?:$|[^a-z])",
+    re.I,
+)
+_IFC_BUILDING_HINT_RE = re.compile(
+    r"(?:^|[^a-z])(building|massing|facility|hall|plant|structure|block|wing|annex|tower)(?:$|[^a-z])",
+    re.I,
+)
+_IFC_CIRCULATION_TYPES = frozenset({
+    "IfcRoad",
+    "IfcRoadPart",
+    "IfcPavement",
+    "IfcCourse",
+    "IfcCivilElement",
+    "IfcGeographicElement",
+    "IfcTransportElement",
+    "IfcBridge",
+    "IfcBridgePart",
+    "IfcRailway",
+    "IfcRailwayPart",
+})
+_IFC_STRUCTURAL_TYPES = frozenset({
+    "IfcBeam",
+    "IfcBeamStandardCase",
+    "IfcColumn",
+    "IfcColumnStandardCase",
+    "IfcSlab",
+    "IfcSlabStandardCase",
+    "IfcWall",
+    "IfcWallStandardCase",
+    "IfcFooting",
+    "IfcPile",
+    "IfcMember",
+    "IfcMemberStandardCase",
+    "IfcPlate",
+    "IfcPlateStandardCase",
+    "IfcRoof",
+    "IfcStair",
+    "IfcStairFlight",
+    "IfcRamp",
+    "IfcRampFlight",
+    "IfcRailing",
+})
+_IFC_SPATIAL_ZONE_TYPES = frozenset({
+    "IfcSpace",
+    "IfcZone",
+    "IfcOpeningElement",
+    "IfcOpeningStandardCase",
+    "IfcVirtualElement",
+    "IfcGrid",
+    "IfcAnnotation",
+    "IfcBuildingStorey",
+})
+_IFC_FINISH_TYPES = frozenset({
+    "IfcCovering",
+    "IfcDoor",
+    "IfcDoorStandardCase",
+    "IfcWindow",
+    "IfcWindowStandardCase",
+    "IfcCurtainWall",
+})
+_IFC_MAX_GEOM_PRODUCTS = 500
+_IFC_GEOM_TIME_BUDGET_SEC = 12.0
 
 
 def normalize_model_key(model_name: str) -> str:
@@ -335,20 +411,30 @@ def format_ifc_spatial_summary(
 ) -> list[str]:
     """Formats a compact general-purpose IFC4 spatial geometry table for audit reports and cold verifiers."""
     prods = spatial.get("products") or []
-    if not prods:
+    cross_ov = spatial.get("cross_category_overlaps") or []
+    clashes_3d = spatial.get("clashes_3d") or []
+    if not prods and not cross_ov and not clashes_3d:
         return []
     u = spatial.get("unit_scale_m")
     u_str = f"unit_scale_m={u:g}" if isinstance(u, (int, float)) else "unit_scale_m=unknown"
     ext = spatial.get("scene_extent_m")
     ext_str = f", scene_extent={ext:.2f}m" if isinstance(ext, (int, float)) else ""
     total_n = int(spatial.get("product_count") or len(prods))
-    lines = [f"IFC Spatial Geometry Summary ({u_str}, {total_n} Body product(s){ext_str}):"]
+    fam_counts = spatial.get("family_counts") or {}
+    fam_str = ""
+    if isinstance(fam_counts, dict) and fam_counts:
+        parts = [f"{k}={v}" for k, v in sorted(fam_counts.items()) if v]
+        if parts:
+            fam_str = f" [{', '.join(parts)}]"
+    lines = [f"IFC Spatial Geometry Summary ({u_str}, {total_n} Body product(s){ext_str}){fam_str}:"]
     for item in prods[:max_items]:
         bb = item.get("bbox") or [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
         st = int(item.get("storeys") or 0)
         st_s = f", storeys={st}" if st else ""
+        fam = item.get("family")
+        fam_tag = f"[{fam}] " if fam else ""
         lines.append(
-            f"  - {item.get('type', 'IfcProduct')} '{item.get('name', '?')}': "
+            f"  - {fam_tag}{item.get('type', 'IfcProduct')} '{item.get('name', '?')}': "
             f"bbox=[{bb[0]:.2f},{bb[1]:.2f},{bb[2]:.2f}..{bb[3]:.2f},{bb[4]:.2f},{bb[5]:.2f}] "
             f"size={item.get('dx', 0.0):.2f}x{item.get('dy', 0.0):.2f}x{item.get('dz', 0.0):.2f}m "
             f"area={item.get('area_m2', 0.0):.2f}m2{st_s}"
@@ -358,7 +444,21 @@ def format_ifc_spatial_summary(
     overlaps = spatial.get("overlaps") or []
     if overlaps:
         ov_s = ", ".join(f"{o['a']}<->{o['b']}({o['area_m2']:.2f}m2)" for o in overlaps[:6])
-        lines.append(f"  - Spatial overlaps ({len(overlaps)}): {ov_s}")
+        lines.append(f"  - Same-category 2D overlaps ({len(overlaps)}): {ov_s}")
+    if cross_ov:
+        total_co = int(spatial.get("cross_category_overlap_count") or len(cross_ov))
+        co_s = ", ".join(
+            f"{o['a']}[{o.get('a_family', '?')}]<->{o['b']}[{o.get('b_family', '?')}]({o['area_m2']:.2f}m2)"
+            for o in cross_ov[:10]
+        )
+        lines.append(f"  - Cross-category 2D overlaps ({total_co}): {co_s}")
+    if clashes_3d:
+        total_c3 = int(spatial.get("clash_3d_count") or len(clashes_3d))
+        c3_s = ", ".join(
+            f"{c['a']}<->{c['b']}({c.get('ox', 0):.2f}x{c.get('oy', 0):.2f}x{c.get('oz', 0):.2f}m)"
+            for c in clashes_3d[:10]
+        )
+        lines.append(f"  - 3D hard clashes ({total_c3}, showing top {min(len(clashes_3d), 10)}): {c3_s}")
     closest = spatial.get("closest_pairs") or []
     if closest:
         cl_s = ", ".join(f"{c['a']}<->{c['b']}={c['clearance_m']:.2f}m" for c in closest[:5])
@@ -390,41 +490,208 @@ class AuditReport:
         return "\n".join(lines)
 
 
-def _check_xlsx(path: pathlib.Path, finding: ArtifactFinding) -> None:
+def _normalize_xlsx_stem(name_or_path: str) -> str:
+    """Normalizes an `.xlsx` filename stem by stripping generic template/starter affixes."""
+    base = posixpath.basename(str(name_or_path).replace("\\", "/")).lower()
+    if base.endswith(".xlsx"):
+        base = base[:-5]
+    cleaned = re.sub(r"(?:^|[_\-\s]+)(?:template|blank|starter|form)(?=$|[_\-\s]+)", "_", base)
+    cleaned = re.sub(r"[_\-\s]+", "_", cleaned).strip("_")
+    return cleaned or base
+
+
+def _is_template_xlsx_path(path_str: str) -> bool:
+    """Returns True if a workspace `.xlsx` path clearly represents a starter/template workbook."""
+    norm = str(path_str).replace("\\", "/")
+    base = posixpath.basename(norm)
+    stem = base[:-5] if base.lower().endswith(".xlsx") else base
+    return bool(_XLSX_TEMPLATE_DIR_RE.search(norm) or _XLSX_TEMPLATE_NAME_RE.search(stem))
+
+
+def _read_xlsx_template_meta(path: pathlib.Path) -> dict[str, Any] | None:
+    """Extracts worksheet names (and optional top-row headers) from a starter `.xlsx` file."""
+    try:
+        if not path.is_file() or path.stat().st_size == 0 or path.stat().st_size > 25 * 1024 * 1024:
+            return None
+        sheets: list[str] = []
+        headers: dict[str, list[str]] = {}
+        try:
+            import openpyxl  # type: ignore
+
+            wb = openpyxl.load_workbook(path, read_only=True, data_only=True)
+            sheets = list(wb.sheetnames[:30])
+            for sn in sheets[:20]:
+                ws = wb[sn]
+                for r_idx, row in enumerate(ws.iter_rows(min_row=1, max_row=5, max_col=30, values_only=True), start=1):
+                    strs = [str(v).strip() for v in row if isinstance(v, str) and v.strip()]
+                    if len(strs) >= 2 or (r_idx == 1 and strs):
+                        headers[sn] = strs[:25]
+                        break
+            wb.close()
+        except ImportError:
+            with zipfile.ZipFile(path, "r") as zf:
+                if "xl/workbook.xml" in zf.namelist():
+                    xroot = ET.fromstring(zf.read("xl/workbook.xml"))
+                    sheets = [
+                        el.attrib.get("name", "")
+                        for el in xroot.iter()
+                        if el.tag.endswith("}sheet") or el.tag == "sheet"
+                    ]
+                    sheets = [s for s in sheets if s][:30]
+        if not sheets:
+            return None
+        return {"path": str(path), "sheets": sheets, "headers": headers}
+    except Exception:
+        return None
+
+
+def _discover_local_xlsx_templates(target_path: pathlib.Path) -> list[dict[str, Any]]:
+    """Auto-discovers starter template `.xlsx` files in sibling/parent `templates/` directories (<= 2 levels up)."""
+    out: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    try:
+        target_real = os.path.realpath(str(target_path))
+    except OSError:
+        target_real = str(target_path)
+    cur = target_path.parent
+    for _ in range(3):
+        if not cur or not cur.exists() or cur == cur.parent:
+            break
+        cand_dirs = [cur]
+        for sub_name in ("templates", "template", "starters", "starter", "forms"):
+            sd = cur / sub_name
+            if sd.is_dir():
+                cand_dirs.append(sd)
+        for d in cand_dirs:
+            try:
+                for p in sorted(d.glob("*.xlsx")):
+                    rp = os.path.realpath(str(p))
+                    if rp == target_real or rp in seen:
+                        continue
+                    if not _is_template_xlsx_path(str(p)):
+                        continue
+                    meta = _read_xlsx_template_meta(p)
+                    if meta is not None:
+                        seen.add(rp)
+                        out.append(meta)
+            except OSError:
+                pass
+        cur = cur.parent
+    return out
+
+
+def _normalize_template_baselines(
+    template_baselines: dict[str, list[str]] | list[dict[str, Any]] | None,
+) -> list[dict[str, Any]]:
+    if not template_baselines:
+        return []
+    if isinstance(template_baselines, dict):
+        return [
+            {"path": str(k), "sheets": list(v), "headers": {}}
+            for k, v in template_baselines.items()
+            if isinstance(v, (list, tuple)) and v
+        ]
+    out: list[dict[str, Any]] = []
+    for item in template_baselines:
+        if isinstance(item, dict) and item.get("sheets"):
+            out.append(item)
+    return out
+
+
+def _match_xlsx_template(
+    source_path: str | None,
+    member_name: str,
+    baselines: list[dict[str, Any]],
+) -> dict[str, Any] | None:
+    """Matches a deliverable `.xlsx` against Turn-0 workspace baselines (exact overwrite OR template-stem match)."""
+    if not baselines:
+        return None
+    if source_path:
+        norm_src = posixpath.normpath(str(source_path).replace("\\", "/"))
+        for b in baselines:
+            bp = posixpath.normpath(str(b.get("path") or "").replace("\\", "/"))
+            if bp and bp == norm_src:
+                return b
+    target_stem = _normalize_xlsx_stem(member_name)
+    if not target_stem:
+        return None
+    for b in baselines:
+        bp = str(b.get("path") or "")
+        if not _is_template_xlsx_path(bp):
+            continue
+        if _normalize_xlsx_stem(bp) == target_stem:
+            return b
+    return None
+
+
+def _audit_xlsx_bytes(
+    raw_bytes: bytes,
+    label: str,
+    errors: list[str],
+    warnings: list[str],
+    details: dict[str, Any] | None = None,
+    *,
+    source_path: str | None = None,
+    member_name: str | None = None,
+    template_baselines: list[dict[str, Any]] | None = None,
+) -> None:
+    """General-purpose `.xlsx` integrity, template-preservation, and uniform-column audit."""
     try:
         import openpyxl  # type: ignore
     except ImportError:
-        # Fallback: verify valid zip with xl/workbook.xml
-        if not zipfile.is_zipfile(path):
-            finding.errors.append("xlsx is not a valid ZIP/OOXML container")
+        if not zipfile.is_zipfile(io.BytesIO(raw_bytes)):
+            errors.append(f"{label}: not a valid ZIP/OOXML container")
             return
-        with zipfile.ZipFile(path) as zf:
+        with zipfile.ZipFile(io.BytesIO(raw_bytes)) as zf:
             names = set(zf.namelist())
             if "xl/workbook.xml" not in names:
-                finding.errors.append("xlsx missing xl/workbook.xml")
-            finding.details["zip_members"] = len(names)
+                errors.append(f"{label}: missing xl/workbook.xml")
+            if details is not None:
+                details["zip_members"] = len(names)
         return
 
-    wb = openpyxl.load_workbook(path, data_only=True)
-    wb_f = openpyxl.load_workbook(path, data_only=False)
-    finding.details["sheets"] = list(wb.sheetnames)
-    if not wb.sheetnames:
-        finding.errors.append("xlsx has zero worksheets")
+    try:
+        wb = openpyxl.load_workbook(io.BytesIO(raw_bytes), data_only=True)
+        wb_f = openpyxl.load_workbook(io.BytesIO(raw_bytes), data_only=False)
+    except Exception as exc:
+        errors.append(f"{label}: failed xlsx parse: {exc}")
         return
+
+    sheetnames = list(wb.sheetnames)
+    if details is not None and "sheets" not in details:
+        details["sheets"] = sheetnames
+    if not sheetnames:
+        errors.append(f"{label}: xlsx has zero worksheets")
+        return
+
     formula_errs: list[str] = []
     uncached_formulas: list[str] = []
     placeholders: list[str] = []
     non_finite: list[str] = []
     non_empty = 0
-    for sname in wb.sheetnames:
+    sheet_non_empty: dict[str, int] = {}
+    sheet_top_tokens: dict[str, set[str]] = {}
+    uniform_findings: list[dict[str, Any]] = []
+
+    for sname in sheetnames:
         ws = wb[sname]
         ws_f = wb_f[sname]
+        s_non_empty = 0
+        rows_vals: list[list[Any]] = []
+        top_toks: set[str] = set()
         for r_idx, row in enumerate(ws.iter_rows(values_only=False), start=1):
+            row_vals: list[Any] = []
+            row_has_data = False
             for c_idx, cell in enumerate(row, start=1):
                 val = cell.value
                 raw_val = ws_f.cell(r_idx, c_idx).value
+                row_vals.append(val)
                 if val is not None and val != "":
                     non_empty += 1
+                    s_non_empty += 1
+                    row_has_data = True
+                    if r_idx <= 5 and isinstance(val, str):
+                        top_toks.add(val.strip().lower())
                 elif isinstance(raw_val, str) and raw_val.startswith("="):
                     uncached_formulas.append(f"{sname}!{cell.coordinate}")
                 if isinstance(val, float) and not math.isfinite(val):
@@ -437,30 +704,160 @@ def _check_xlsx(path: pathlib.Path, finding: ArtifactFinding) -> None:
                         non_finite.append(f"{sname}!{cell.coordinate}={sv}")
                     elif PLACEHOLDER_CELL_RE.match(sv):
                         placeholders.append(f"{sname}!{cell.coordinate}={sv}")
-    finding.details["non_empty_cells"] = non_empty
+            if row_has_data:
+                rows_vals.append(row_vals)
+        sheet_non_empty[sname] = s_non_empty
+        sheet_top_tokens[sname] = top_toks
+
+        # General-purpose uniform-constant numeric column audit across multi-row tables
+        if len(rows_vals) >= 6:
+            hdr_idx = 0
+            for ri in range(min(5, len(rows_vals))):
+                str_cnt = sum(1 for v in rows_vals[ri] if isinstance(v, str) and v.strip())
+                if str_cnt >= 2:
+                    hdr_idx = ri
+                    break
+            hdr_row = rows_vals[hdr_idx]
+            data_rows = rows_vals[hdr_idx + 1 :]
+            if len(data_rows) >= 5:
+                max_cols = max((len(r) for r in data_rows), default=0)
+                uniform_cols: list[tuple[str, float, int]] = []
+                numeric_cols_total = 0
+                for ci in range(max_cols):
+                    h_raw = hdr_row[ci] if ci < len(hdr_row) else None
+                    h_str = str(h_raw).strip() if isinstance(h_raw, str) and h_raw.strip() else f"col_{ci + 1}"
+                    if _XLSX_ID_COL_RE.match(h_str.replace(" ", "_").lower()):
+                        continue
+                    col_non_empty = [
+                        r[ci] for r in data_rows
+                        if ci < len(r) and r[ci] is not None and r[ci] != ""
+                    ]
+                    if len(col_non_empty) < 5:
+                        continue
+                    nums = [
+                        float(v) for v in col_non_empty
+                        if isinstance(v, (int, float))
+                        and not isinstance(v, bool)
+                        and math.isfinite(float(v))
+                    ]
+                    if len(nums) < 5 or len(nums) < 0.8 * len(col_non_empty):
+                        continue
+                    numeric_cols_total += 1
+                    uniq = {round(x, 6) for x in nums}
+                    if len(uniq) == 1:
+                        const_val = next(iter(uniq))
+                        if const_val != 0.0:
+                            uniform_cols.append((h_str, const_val, len(nums)))
+                if len(uniform_cols) >= 2 or (
+                    len(data_rows) >= 10 and numeric_cols_total == 1 and len(uniform_cols) == 1
+                ):
+                    cols_desc = ", ".join(f"{c}={v:g}" for c, v, _ in uniform_cols[:6])
+                    warnings.append(
+                        f"{label}: sheet '{sname}' ({len(data_rows)} data rows) has suspiciously uniform "
+                        f"constant numeric column(s) ({cols_desc}) — verify values are physically computed "
+                        f"rather than repeated placeholders"
+                    )
+                    uniform_findings.append(
+                        {
+                            "sheet": sname,
+                            "rows": len(data_rows),
+                            "columns": [{"col": c, "value": v, "count": n} for c, v, n in uniform_cols[:6]],
+                        }
+                    )
+
+    if details is not None:
+        if "non_empty_cells" not in details:
+            details["non_empty_cells"] = non_empty
+        if uniform_findings:
+            details.setdefault("xlsx_uniform_tables", []).extend(uniform_findings[:10])
+
+    # Template-integrity check against starter workspace `.xlsx` baselines
+    matched_tpl = _match_xlsx_template(source_path, member_name or label, template_baselines or [])
+    if matched_tpl is not None:
+        tpl_sheets = [str(s) for s in (matched_tpl.get("sheets") or []) if s]
+        tpl_name = posixpath.basename(str(matched_tpl.get("path") or "template.xlsx").replace("\\", "/"))
+        missing_sheets = [s for s in tpl_sheets if s not in sheetnames]
+        if missing_sheets:
+            errors.append(
+                f"{label}: missing {len(missing_sheets)} required template sheet(s) from '{tpl_name}': "
+                f"{missing_sheets[:10]} (found: {sheetnames[:12]})"
+            )
+        blank_extra = [
+            s for s in sheetnames
+            if s not in tpl_sheets and sheet_non_empty.get(s, 0) == 0
+        ]
+        if blank_extra:
+            warnings.append(
+                f"{label}: contains blank extra/default sheet(s) {blank_extra[:4]} not present in "
+                f"template '{tpl_name}' — workbook appears recreated from scratch instead of loading template"
+            )
+        tpl_headers = matched_tpl.get("headers") or {}
+        if isinstance(tpl_headers, dict):
+            for sn, req_hdrs in tpl_headers.items():
+                if sn not in sheetnames or not isinstance(req_hdrs, list) or len(req_hdrs) < 2:
+                    continue
+                present = sheet_top_tokens.get(sn) or set()
+                miss_h = [h for h in req_hdrs if str(h).strip().lower() not in present]
+                if len(miss_h) >= max(2, (len(req_hdrs) + 1) // 2):
+                    warnings.append(
+                        f"{label}: sheet '{sn}' missing {len(miss_h)}/{len(req_hdrs)} template header(s) "
+                        f"from '{tpl_name}': {miss_h[:6]}"
+                    )
+    elif len(sheetnames) >= 2:
+        blank_defaults = [
+            s for s in sheetnames
+            if s.strip().lower() in _XLSX_DEFAULT_BLANK_SHEETS and sheet_non_empty.get(s, 0) == 0
+        ]
+        if blank_defaults:
+            warnings.append(
+                f"{label}: contains empty default worksheet(s) {blank_defaults} (0 non-empty cells) "
+                f"alongside populated tabs — verify workbook was not recreated from scratch missing template schema"
+            )
+
     if non_empty == 0:
-        finding.errors.append("xlsx contains zero non-empty cells")
+        errors.append(f"{label}: xlsx contains zero non-empty cells")
     if uncached_formulas:
         sample = ", ".join(uncached_formulas[:8])
-        finding.errors.append(
-            f"xlsx has {len(uncached_formulas)} uncached formula cell(s) reading None under data_only=True ({sample}); "
+        errors.append(
+            f"{label}: xlsx has {len(uncached_formulas)} uncached formula cell(s) reading None under data_only=True ({sample}); "
             "write computed values or recalculate via LibreOffice"
         )
     if formula_errs:
         sample = ", ".join(formula_errs[:10])
-        finding.errors.append(
-            f"xlsx contains {len(formula_errs)} Excel formula error(s): {sample}"
+        errors.append(
+            f"{label}: xlsx contains {len(formula_errs)} Excel formula error(s): {sample}"
         )
     if non_finite:
         sample = ", ".join(non_finite[:8])
-        finding.errors.append(
-            f"xlsx contains {len(non_finite)} non-finite numeric cell(s) (NaN/Inf): {sample}"
+        errors.append(
+            f"{label}: xlsx contains {len(non_finite)} non-finite numeric cell(s) (NaN/Inf): {sample}"
         )
     if placeholders:
         sample = ", ".join(placeholders[:8])
-        finding.errors.append(
-            f"xlsx contains {len(placeholders)} unresolved placeholder(s): {sample}"
+        errors.append(
+            f"{label}: xlsx contains {len(placeholders)} unresolved placeholder(s): {sample}"
         )
+
+
+def _check_xlsx(
+    path: pathlib.Path,
+    finding: ArtifactFinding,
+    *,
+    template_baselines: list[dict[str, Any]] | None = None,
+) -> None:
+    baselines = list(template_baselines or [])
+    if not baselines:
+        baselines = _discover_local_xlsx_templates(path)
+    _audit_xlsx_bytes(
+        path.read_bytes(),
+        path.name,
+        finding.errors,
+        finding.warnings,
+        finding.details,
+        source_path=str(path),
+        member_name=path.name,
+        template_baselines=baselines,
+    )
 
 
 def _audit_docx_bytes(raw_bytes: bytes, label: str, errors: list[str], details: dict[str, Any] | None = None) -> None:
@@ -653,6 +1050,317 @@ def _product_has_3d_body(prod: Any) -> bool:
     return False
 
 
+def _ifc_is_a_safe(ent: Any, type_name: str) -> bool:
+    try:
+        return bool(ent.is_a(type_name))
+    except Exception:
+        return False
+
+
+def _classify_ifc_family(prod: Any) -> str:
+    """Classifies an IfcProduct into a general-purpose engineering geometry family."""
+    ptype = prod.is_a()
+    if ptype == "IfcSite":
+        return "site_boundary"
+    if (
+        ptype in _IFC_SPATIAL_ZONE_TYPES
+        or _ifc_is_a_safe(prod, "IfcSpace")
+        or _ifc_is_a_safe(prod, "IfcOpeningElement")
+    ):
+        return "spatial_zone"
+    if ptype in _IFC_FINISH_TYPES or _ifc_is_a_safe(prod, "IfcCovering"):
+        return "finish"
+    if ptype == "IfcBuilding" or _ifc_is_a_safe(prod, "IfcBuilding"):
+        return "building"
+    if (
+        ptype in _IFC_CIRCULATION_TYPES
+        or _ifc_is_a_safe(prod, "IfcCivilElement")
+        or _ifc_is_a_safe(prod, "IfcGeographicElement")
+        or _ifc_is_a_safe(prod, "IfcTransportElement")
+    ):
+        return "civil_circulation"
+    low_t = ptype.lower()
+    if _ifc_is_a_safe(prod, "IfcDistributionElement") or any(
+        tok in low_t
+        for tok in ("pipe", "duct", "cable", "flow", "distribution", "terminal", "fitting", "conduit", "busbar")
+    ):
+        return "mep_flow"
+    if (
+        ptype in _IFC_STRUCTURAL_TYPES
+        or _ifc_is_a_safe(prod, "IfcBeam")
+        or _ifc_is_a_safe(prod, "IfcColumn")
+        or _ifc_is_a_safe(prod, "IfcSlab")
+        or _ifc_is_a_safe(prod, "IfcWall")
+        or _ifc_is_a_safe(prod, "IfcFooting")
+        or _ifc_is_a_safe(prod, "IfcPile")
+        or _ifc_is_a_safe(prod, "IfcMember")
+        or _ifc_is_a_safe(prod, "IfcPlate")
+        or _ifc_is_a_safe(prod, "IfcRoof")
+    ):
+        return "structural"
+    if _ifc_is_a_safe(prod, "IfcFurnishingElement") or "furniture" in low_t:
+        return "equipment_furniture"
+    if ptype in ("IfcBuildingElementProxy", "IfcProxy") or _ifc_is_a_safe(prod, "IfcBuildingElementProxy"):
+        hint = " ".join(
+            str(getattr(prod, attr, "") or "")
+            for attr in ("ObjectType", "PredefinedType", "Name")
+        )
+        if _IFC_CIRCULATION_HINT_RE.search(hint):
+            return "civil_circulation"
+        if _IFC_BUILDING_HINT_RE.search(hint):
+            return "building"
+    return "other"
+
+
+def _iter_ifc_entities(val: Any) -> tuple[Any, ...]:
+    """Safely iterates an IFC aggregation/relation attribute even on malformed STEP files with scalar values."""
+    if isinstance(val, (tuple, list)):
+        return tuple(x for x in val if hasattr(x, "id"))
+    if hasattr(val, "id"):
+        return (val,)
+    return ()
+
+
+def _build_ifc_linked_pairs(model: Any) -> set[tuple[int, int]]:
+    """Collects entity ID pairs linked by containment, aggregation, nesting, voids, or explicit connections."""
+    linked: set[tuple[int, int]] = set()
+    port_owner: dict[int, int] = {}
+
+    def _add(a: Any, b: Any) -> None:
+        if not (hasattr(a, "id") and hasattr(b, "id")):
+            return
+        ia, ib = int(a.id()), int(b.id())
+        if ia != ib:
+            linked.add((ia, ib) if ia < ib else (ib, ia))
+
+    for rtype in ("IfcRelAggregates", "IfcRelNests"):
+        try:
+            rels = model.by_type(rtype)
+        except Exception:
+            rels = ()
+        for rel in rels:
+            parent = getattr(rel, "RelatingObject", None)
+            for ch in _iter_ifc_entities(getattr(rel, "RelatedObjects", None)):
+                _add(parent, ch)
+                if hasattr(parent, "id") and _ifc_is_a_safe(ch, "IfcPort"):
+                    port_owner[int(ch.id())] = int(parent.id())
+
+    try:
+        for rel in model.by_type("IfcRelContainedInSpatialStructure"):
+            parent = getattr(rel, "RelatingStructure", None)
+            for ch in _iter_ifc_entities(getattr(rel, "RelatedElements", None)):
+                _add(parent, ch)
+    except Exception:
+        pass
+
+    try:
+        for rel in model.by_type("IfcRelConnectsPortToElement"):
+            pt = getattr(rel, "RelatingPort", None)
+            el = getattr(rel, "RelatedElement", None)
+            if hasattr(pt, "id") and hasattr(el, "id"):
+                port_owner[int(pt.id())] = int(el.id())
+                _add(pt, el)
+    except Exception:
+        pass
+
+    try:
+        for rel in model.by_type("IfcRelConnectsPorts"):
+            p1 = getattr(rel, "RelatingPort", None)
+            p2 = getattr(rel, "RelatedPort", None)
+            if hasattr(p1, "id") and hasattr(p2, "id"):
+                o1 = port_owner.get(int(p1.id()))
+                o2 = port_owner.get(int(p2.id()))
+                if o1 is not None and o2 is not None and o1 != o2:
+                    linked.add((o1, o2) if o1 < o2 else (o2, o1))
+            rz = getattr(rel, "RealizingElement", None)
+            if hasattr(rz, "id"):
+                for p in (p1, p2):
+                    if hasattr(p, "id") and int(p.id()) in port_owner:
+                        o = port_owner[int(p.id())]
+                        ir = int(rz.id())
+                        if o != ir:
+                            linked.add((o, ir) if o < ir else (ir, o))
+    except Exception:
+        pass
+
+    for rtype, a_attr, b_attr in (
+        ("IfcRelConnectsElements", "RelatingElement", "RelatedElement"),
+        ("IfcRelVoidsElement", "RelatingBuildingElement", "RelatedOpeningElement"),
+        ("IfcRelFillsElement", "RelatingOpeningElement", "RelatedBuildingElement"),
+    ):
+        try:
+            rels = model.by_type(rtype)
+        except Exception:
+            rels = ()
+        for rel in rels:
+            _add(getattr(rel, a_attr, None), getattr(rel, b_attr, None))
+            for rz in _iter_ifc_entities(getattr(rel, "RealizingElements", None)):
+                _add(getattr(rel, a_attr, None), rz)
+                _add(getattr(rel, b_attr, None), rz)
+
+    return linked
+
+
+def _extract_ifc_pset_corridors(
+    model: Any, has_shapely: bool
+) -> list[tuple[dict[str, Any], Any]]:
+    """Extracts 2D surface circulation corridors encoded in JSON PropertySets on IfcSite/IfcProject."""
+    out: list[tuple[dict[str, Any], Any]] = []
+    if has_shapely:
+        from shapely.geometry import LineString as _ShLineString  # type: ignore
+        from shapely.geometry import Polygon as _ShPolygon  # type: ignore
+    else:
+        _ShLineString = None  # type: ignore
+        _ShPolygon = None  # type: ignore
+
+    def _parse_xy_pts(raw_geom: Any) -> list[tuple[float, float]] | None:
+        if not isinstance(raw_geom, list) or len(raw_geom) < 2:
+            return None
+        pts: list[tuple[float, float]] = []
+        for p in raw_geom:
+            if not isinstance(p, (list, tuple)) or len(p) < 2:
+                return None
+            x, y = p[0], p[1]
+            if (
+                not isinstance(x, (int, float))
+                or isinstance(x, bool)
+                or not isinstance(y, (int, float))
+                or isinstance(y, bool)
+            ):
+                return None
+            fx, fy = float(x), float(y)
+            if not (math.isfinite(fx) and math.isfinite(fy)):
+                return None
+            pts.append((fx, fy))
+        return pts if len(pts) >= 2 else None
+
+    def _collect_items(obj: Any, depth: int = 0) -> None:
+        if depth > 2 or len(out) >= 120:
+            return
+        if isinstance(obj, list):
+            for el in obj:
+                if isinstance(el, dict):
+                    raw_geom = None
+                    for gk in ("geom", "polyline", "points", "coords", "path", "vertices"):
+                        if isinstance(el.get(gk), list):
+                            raw_geom = el[gk]
+                            break
+                    pts = _parse_xy_pts(raw_geom) if raw_geom is not None else None
+                    if pts is None:
+                        continue
+                    width = 0.0
+                    for wk in ("width_m", "width", "corridor_width", "lane_width"):
+                        wv = el.get(wk)
+                        if isinstance(wv, (int, float)) and not isinstance(wv, bool) and math.isfinite(float(wv)) and float(wv) > 0.0:
+                            width = float(wv)
+                            break
+                    ctype = str(el.get("type") or el.get("category") or el.get("kind") or "corridor")
+                    is_closed_poly = len(pts) >= 4 and pts[0] == pts[-1]
+                    if width <= 0.0 and not (is_closed_poly and _IFC_CIRCULATION_HINT_RE.search(ctype)):
+                        continue
+                    cid = str(el.get("id") or el.get("name") or f"corridor_{len(out) + 1}")
+                    xs = [q[0] for q in pts]
+                    ys = [q[1] for q in pts]
+                    pad = width / 2.0 if width > 0.0 else 0.0
+                    x0, x1 = min(xs) - pad, max(xs) + pad
+                    y0, y1 = min(ys) - pad, max(ys) + pad
+                    fp_poly = None
+                    area_m2 = (x1 - x0) * (y1 - y0)
+                    if has_shapely:
+                        try:
+                            if width > 0.0:
+                                fp_poly = _ShLineString(pts).buffer(width / 2.0, cap_style=2, join_style=2)
+                            else:
+                                fp_poly = _ShPolygon(pts)
+                            if fp_poly is not None and not fp_poly.is_valid:
+                                fp_poly = fp_poly.buffer(0)
+                            if fp_poly is not None and not fp_poly.is_empty:
+                                b = fp_poly.bounds
+                                x0, y0, x1, y1 = float(b[0]), float(b[1]), float(b[2]), float(b[3])
+                                area_m2 = float(fp_poly.area)
+                        except Exception:
+                            fp_poly = None
+                    out.append(
+                        (
+                            {
+                                "id": None,
+                                "type": f"PsetCorridor({ctype})",
+                                "name": cid,
+                                "family": "civil_circulation",
+                                "bbox": [round(x0, 3), round(y0, 3), 0.0, round(x1, 3), round(y1, 3), 0.0],
+                                "dx": round(x1 - x0, 3),
+                                "dy": round(y1 - y0, 3),
+                                "dz": 0.0,
+                                "area_m2": round(area_m2, 3),
+                                "bbox_area_m2": round((x1 - x0) * (y1 - y0), 3),
+                                "storeys": 0,
+                            },
+                            fp_poly,
+                        )
+                    )
+        elif isinstance(obj, dict):
+            for v in obj.values():
+                if isinstance(v, (list, dict)):
+                    _collect_items(v, depth + 1)
+
+    try:
+        rels = model.by_type("IfcRelDefinesByProperties")
+    except Exception:
+        rels = ()
+    for rel in rels:
+        objs = _iter_ifc_entities(getattr(rel, "RelatedObjects", None))
+        if not any(_ifc_is_a_safe(o, "IfcSite") or _ifc_is_a_safe(o, "IfcProject") for o in objs):
+            continue
+        pdef = getattr(rel, "RelatingPropertyDefinition", None)
+        if not hasattr(pdef, "id") or not _ifc_is_a_safe(pdef, "IfcPropertySet"):
+            continue
+        for prop in _iter_ifc_entities(getattr(pdef, "HasProperties", None)):
+            nv = getattr(prop, "NominalValue", None)
+            val = getattr(nv, "wrappedValue", None) if nv is not None else None
+            if isinstance(val, str) and len(val) <= 2 * 1024 * 1024:
+                sv = val.strip()
+                if sv.startswith("{") or sv.startswith("["):
+                    try:
+                        parsed = json.loads(sv)
+                        _collect_items(parsed, 0)
+                    except Exception:
+                        pass
+    return out
+
+
+def _mep_trade_token(ifc_type: str) -> str:
+    low = ifc_type.lower()
+    if "pipe" in low:
+        return "pipe"
+    if "duct" in low:
+        return "duct"
+    if "cablecarrier" in low:
+        return "cablecarrier"
+    if "cable" in low:
+        return "cable"
+    if "flow" in low:
+        return "flow"
+    return low
+
+
+def _is_adjacent_mep_fitting_touch(
+    a: dict[str, Any], b: dict[str, Any], ox: float, oy: float, oz: float
+) -> bool:
+    """Returns True when a same-trade MEP segment and fitting overlap only at an endpoint socket."""
+    ta, tb = str(a.get("type", "")), str(b.get("type", ""))
+    a_fit = "fitting" in ta.lower()
+    b_fit = "fitting" in tb.lower()
+    if not (a_fit ^ b_fit):
+        return False
+    if _mep_trade_token(ta) != _mep_trade_token(tb):
+        return False
+    seg = b if a_fit else a
+    long_dim = max(float(seg.get("dx", 0.0)), float(seg.get("dy", 0.0)), float(seg.get("dz", 0.0)))
+    if long_dim <= 0.0:
+        return False
+    return min(ox, oy, oz) <= min(0.15, long_dim * 0.15)
+
+
 def _check_ifc(path: pathlib.Path, finding: ArtifactFinding) -> None:
     raw_bytes = path.read_bytes()
     head = raw_bytes[:256].decode("utf-8", errors="replace")
@@ -745,30 +1453,37 @@ def _check_ifc(path: pathlib.Path, finding: ArtifactFinding) -> None:
             storey_counts: dict[int, int] = {}
             for rel in model.by_type("IfcRelAggregates"):
                 parent = getattr(rel, "RelatingObject", None)
-                if parent is not None and parent.is_a("IfcBuilding"):
+                if hasattr(parent, "id") and _ifc_is_a_safe(parent, "IfcBuilding"):
                     st_cnt = sum(
                         1
-                        for ch in (getattr(rel, "RelatedObjects", None) or ())
-                        if ch.is_a("IfcBuildingStorey")
+                        for ch in _iter_ifc_entities(getattr(rel, "RelatedObjects", None))
+                        if _ifc_is_a_safe(ch, "IfcBuildingStorey")
                     )
                     if st_cnt:
                         storey_counts[parent.id()] = storey_counts.get(parent.id(), 0) + st_cnt
 
-            def _prod_sort_key(pr: Any) -> tuple[int, str, int]:
-                if pr.is_a("IfcBuilding"):
-                    rk = 0
-                elif pr.is_a("IfcBuildingStorey"):
-                    rk = 1
-                elif pr.is_a("IfcSpace"):
-                    rk = 2
-                else:
-                    rk = 3
-                return (rk, str(getattr(pr, "Name", "") or ""), int(pr.id()))
+            linked_pairs = _build_ifc_linked_pairs(model)
+            fam_rank = {
+                "building": 0,
+                "civil_circulation": 1,
+                "mep_flow": 2,
+                "structural": 3,
+                "equipment_furniture": 4,
+                "other": 5,
+                "finish": 6,
+                "spatial_zone": 7,
+                "site_boundary": 8,
+            }
+            prod_families: dict[int, str] = {}
+            body_raw = [pr for pr in products if _product_has_3d_body(pr)]
+            for pr in body_raw:
+                prod_families[int(pr.id())] = _classify_ifc_family(pr)
 
-            body_prods = sorted(
-                (pr for pr in products if _product_has_3d_body(pr)),
-                key=_prod_sort_key,
-            )
+            def _prod_sort_key(pr: Any) -> tuple[int, str, int]:
+                fam = prod_families.get(int(pr.id()), "other")
+                return (fam_rank.get(fam, 5), str(getattr(pr, "Name", "") or ""), int(pr.id()))
+
+            body_prods = sorted(body_raw, key=_prod_sort_key)
             if body_prods:
                 settings = ifcopenshell.geom.settings()
                 try:
@@ -790,8 +1505,15 @@ def _check_ifc(path: pathlib.Path, finding: ArtifactFinding) -> None:
                 geom_errs: list[str] = []
                 spatial_items: list[dict[str, Any]] = []
                 poly_map: list[Any] = []
-                for pr in body_prods[:40]:
+                checked_count = 0
+                t_geom_start = time.monotonic()
+                use_exact_union_all = len(body_prods) <= 80
+                for pr in body_prods[:_IFC_MAX_GEOM_PRODUCTS]:
+                    if checked_count >= 40 and (time.monotonic() - t_geom_start) > _IFC_GEOM_TIME_BUDGET_SEC:
+                        break
+                    checked_count += 1
                     pname = str(getattr(pr, "Name", "") or f"#{pr.id()}")
+                    fam = prod_families.get(int(pr.id()), "other")
                     try:
                         sh = ifcopenshell.geom.create_shape(settings, pr)
                         verts = getattr(sh.geometry, "verts", ())
@@ -815,7 +1537,8 @@ def _check_ifc(path: pathlib.Path, finding: ArtifactFinding) -> None:
                         area_m2 = bbox_area
                         if has_shapely:
                             try:
-                                if faces and len(faces) <= 9000:
+                                need_exact = use_exact_union_all or fam in ("building", "civil_circulation")
+                                if need_exact and faces and len(faces) <= 9000:
                                     tris = []
                                     for fi in range(0, len(faces) - 2, 3):
                                         p0 = pts[faces[fi]]
@@ -847,8 +1570,10 @@ def _check_ifc(path: pathlib.Path, finding: ArtifactFinding) -> None:
                             )
                         spatial_items.append(
                             {
+                                "id": int(pr.id()),
                                 "type": pr.is_a(),
                                 "name": pname,
+                                "family": fam,
                                 "bbox": [round(x0, 3), round(y0, 3), round(z0, 3), round(x1, 3), round(y1, 3), round(z1, 3)],
                                 "dx": round(dx, 3),
                                 "dy": round(dy, 3),
@@ -861,7 +1586,16 @@ def _check_ifc(path: pathlib.Path, finding: ArtifactFinding) -> None:
                         poly_map.append(fp_poly)
                     except Exception as gexc:
                         geom_errs.append(f"{pr.is_a()}({pname}): {str(gexc)[:110]}")
-                finding.details["body_products_checked"] = min(len(body_prods), 40)
+
+                # Also extract general 2D polyline corridors encoded on IfcSite/IfcProject PropertySets
+                pset_corridors = _extract_ifc_pset_corridors(model, has_shapely)
+                corridor_items: list[dict[str, Any]] = []
+                corridor_polys: list[Any] = []
+                for c_item, c_poly in pset_corridors:
+                    corridor_items.append(c_item)
+                    corridor_polys.append(c_poly)
+
+                finding.details["body_products_checked"] = checked_count
                 if spatial_items:
                     sx0 = min(it["bbox"][0] for it in spatial_items)
                     sy0 = min(it["bbox"][1] for it in spatial_items)
@@ -869,77 +1603,208 @@ def _check_ifc(path: pathlib.Path, finding: ArtifactFinding) -> None:
                     sx1 = max(it["bbox"][3] for it in spatial_items)
                     sy1 = max(it["bbox"][4] for it in spatial_items)
                     sz1 = max(it["bbox"][5] for it in spatial_items)
-                    bldg_idxs = [i for i, it in enumerate(spatial_items) if it["type"] == "IfcBuilding"]
+
+                    fam_counts: dict[str, int] = {}
+                    for it in spatial_items:
+                        f_k = it["family"]
+                        fam_counts[f_k] = fam_counts.get(f_k, 0) + 1
+                    for it in corridor_items:
+                        f_k = it["family"]
+                        fam_counts[f_k] = fam_counts.get(f_k, 0) + 1
+
+                    # 1. Building-vs-building 2D overlaps & closest XY clearances
+                    bldg_idxs = [i for i, it in enumerate(spatial_items) if it["family"] == "building"]
                     check_bldg_mode = len(bldg_idxs) >= 2
-                    pair_idxs = bldg_idxs if check_bldg_mode else (list(range(len(spatial_items))) if len(spatial_items) <= 30 else [])
                     overlaps: list[dict[str, Any]] = []
                     clearances: list[dict[str, Any]] = []
-                    for ii in range(len(pair_idxs)):
-                        ia = pair_idxs[ii]
-                        a = spatial_items[ia]
-                        ba = a["bbox"]
-                        pa = poly_map[ia]
-                        for jj in range(ii + 1, len(pair_idxs)):
-                            ib = pair_idxs[jj]
-                            b = spatial_items[ib]
-                            bb = b["bbox"]
-                            pb = poly_map[ib]
-                            z_ov = min(ba[5], bb[5]) - max(ba[2], bb[2])
-                            if not check_bldg_mode and z_ov <= 0.005:
-                                continue
-                            bx_ov = max(0.0, min(ba[3], bb[3]) - max(ba[0], bb[0]))
-                            by_ov = max(0.0, min(ba[4], bb[4]) - max(ba[1], bb[1]))
-                            inter_a = 0.0
-                            dist_m: float | None = None
-                            if pa is not None and pb is not None:
-                                try:
-                                    if bx_ov > 0.0 and by_ov > 0.0:
-                                        inter_a = float(pa.intersection(pb).area)
-                                    if check_bldg_mode:
+                    if check_bldg_mode:
+                        for ii in range(len(bldg_idxs)):
+                            ia = bldg_idxs[ii]
+                            a = spatial_items[ia]
+                            ba = a["bbox"]
+                            pa = poly_map[ia]
+                            for jj in range(ii + 1, len(bldg_idxs)):
+                                ib = bldg_idxs[jj]
+                                b = spatial_items[ib]
+                                bb = b["bbox"]
+                                pb = poly_map[ib]
+                                bx_ov = max(0.0, min(ba[3], bb[3]) - max(ba[0], bb[0]))
+                                by_ov = max(0.0, min(ba[4], bb[4]) - max(ba[1], bb[1]))
+                                inter_a = 0.0
+                                dist_m: float | None = None
+                                if pa is not None and pb is not None:
+                                    try:
+                                        if bx_ov > 0.0 and by_ov > 0.0:
+                                            inter_a = float(pa.intersection(pb).area)
                                         dist_m = float(pa.distance(pb))
-                                except Exception:
+                                    except Exception:
+                                        inter_a = bx_ov * by_ov
+                                else:
                                     inter_a = bx_ov * by_ov
-                            else:
-                                inter_a = bx_ov * by_ov
-                                if check_bldg_mode:
                                     gx = max(0.0, max(ba[0] - bb[3], bb[0] - ba[3]))
                                     gy = max(0.0, max(ba[1] - bb[4], bb[1] - ba[4]))
                                     dist_m = math.hypot(gx, gy)
-                            ov_thresh = 0.05 if check_bldg_mode else 1e-4
-                            if inter_a > ov_thresh:
-                                overlaps.append(
+                                if inter_a > 0.05:
+                                    overlaps.append(
+                                        {"a": a["name"], "b": b["name"], "area_m2": round(inter_a, 3)}
+                                    )
+                                elif dist_m is not None:
+                                    clearances.append(
+                                        {"a": a["name"], "b": b["name"], "clearance_m": round(dist_m, 3)}
+                                    )
+
+                    # 2. Cross-category 2D footprint overlaps (civil_circulation vs building)
+                    cross_overlaps: list[dict[str, Any]] = []
+                    circ_entries: list[tuple[dict[str, Any], Any]] = [
+                        (spatial_items[i], poly_map[i])
+                        for i, it in enumerate(spatial_items)
+                        if it["family"] == "civil_circulation"
+                    ]
+                    for ci_item, ci_poly in zip(corridor_items, corridor_polys):
+                        circ_entries.append((ci_item, ci_poly))
+                    if bldg_idxs and circ_entries:
+                        for c_item, c_poly in circ_entries:
+                            bc = c_item["bbox"]
+                            cid = c_item.get("id")
+                            for ib in bldg_idxs:
+                                b_item = spatial_items[ib]
+                                bid = b_item.get("id")
+                                if cid is not None and bid is not None:
+                                    pair_k = (cid, bid) if cid < bid else (bid, cid)
+                                    if pair_k in linked_pairs:
+                                        continue
+                                bb = b_item["bbox"]
+                                bx_ov = max(0.0, min(bc[3], bb[3]) - max(bc[0], bb[0]))
+                                by_ov = max(0.0, min(bc[4], bb[4]) - max(bc[1], bb[1]))
+                                if bx_ov <= 0.0 or by_ov <= 0.0:
+                                    continue
+                                pb = poly_map[ib]
+                                if c_poly is not None and pb is not None:
+                                    try:
+                                        inter_a = float(c_poly.intersection(pb).area)
+                                    except Exception:
+                                        inter_a = bx_ov * by_ov
+                                else:
+                                    inter_a = bx_ov * by_ov
+                                if inter_a > 0.05:
+                                    cross_overlaps.append(
+                                        {
+                                            "a": c_item["name"],
+                                            "a_family": "civil_circulation",
+                                            "a_type": c_item["type"],
+                                            "b": b_item["name"],
+                                            "b_family": "building",
+                                            "b_type": b_item["type"],
+                                            "area_m2": round(inter_a, 3),
+                                        }
+                                    )
+
+                    # 3. 3D hard clash sweep-line across mep_flow / structural / equipment_furniture
+                    clashes_3d: list[dict[str, Any]] = []
+                    clash_elig = [
+                        i
+                        for i, it in enumerate(spatial_items)
+                        if it["family"] in ("mep_flow", "structural", "equipment_furniture")
+                    ]
+                    if len(clash_elig) >= 2:
+                        clash_elig.sort(key=lambda idx: spatial_items[idx]["bbox"][0])
+                        for ii in range(len(clash_elig)):
+                            ia = clash_elig[ii]
+                            a = spatial_items[ia]
+                            ba = a["bbox"]
+                            fa = a["family"]
+                            pa = poly_map[ia]
+                            id_a = a["id"]
+                            for jj in range(ii + 1, len(clash_elig)):
+                                ib = clash_elig[jj]
+                                b = spatial_items[ib]
+                                bb = b["bbox"]
+                                if bb[0] >= ba[3] - 0.01:
+                                    break
+                                fb = b["family"]
+                                # Avoid structural-vs-structural beam/column touch noise & furniture-vs-furniture flush racks
+                                if fa != "mep_flow" and fb != "mep_flow":
+                                    if fa == fb:
+                                        continue
+                                id_b = b["id"]
+                                pair_k = (id_a, id_b) if id_a < id_b else (id_b, id_a)
+                                if pair_k in linked_pairs:
+                                    continue
+                                ox = min(ba[3], bb[3]) - max(ba[0], bb[0])
+                                oy = min(ba[4], bb[4]) - max(ba[1], bb[1])
+                                oz = min(ba[5], bb[5]) - max(ba[2], bb[2])
+                                pen_tol = 0.02 if (fa != "mep_flow" and fb != "mep_flow") else 0.01
+                                if ox <= pen_tol or oy <= pen_tol or oz <= pen_tol:
+                                    continue
+                                if fa == "mep_flow" and fb == "mep_flow" and _is_adjacent_mep_fitting_touch(a, b, ox, oy, oz):
+                                    continue
+                                pb = poly_map[ib]
+                                xy_area = ox * oy
+                                if pa is not None and pb is not None:
+                                    try:
+                                        xy_area = float(pa.intersection(pb).area)
+                                    except Exception:
+                                        xy_area = ox * oy
+                                if xy_area <= 1e-4:
+                                    continue
+                                vol_m3 = xy_area * oz
+                                clashes_3d.append(
                                     {
                                         "a": a["name"],
+                                        "a_family": fa,
+                                        "a_type": a["type"],
                                         "b": b["name"],
-                                        "area_m2": round(inter_a, 3),
+                                        "b_family": fb,
+                                        "b_type": b["type"],
+                                        "ox": round(ox, 3),
+                                        "oy": round(oy, 3),
+                                        "oz": round(oz, 3),
+                                        "vol_m3": round(vol_m3, 5),
                                     }
                                 )
-                            elif check_bldg_mode and dist_m is not None:
-                                clearances.append(
-                                    {
-                                        "a": a["name"],
-                                        "b": b["name"],
-                                        "clearance_m": round(dist_m, 3),
-                                    }
-                                )
+
                     overlaps.sort(key=lambda o: -o["area_m2"])
+                    cross_overlaps.sort(key=lambda o: -o["area_m2"])
+                    clashes_3d.sort(key=lambda c: -c["vol_m3"])
                     clearances.sort(key=lambda c: c["clearance_m"])
                     for ov in overlaps[:6]:
                         finding.warnings.append(
                             f"ifc spatial overlap between '{ov['a']}' and '{ov['b']}' (2D overlap={ov['area_m2']:.2f} m2)"
                         )
+                    for cov in cross_overlaps[:10]:
+                        finding.warnings.append(
+                            f"ifc cross-category 2D overlap ({cov['a_family']} vs {cov['b_family']}): "
+                            f"'{cov['a']}' intersects '{cov['b']}' (2D overlap={cov['area_m2']:.2f} m2)"
+                        )
+                    for cl in clashes_3d[:10]:
+                        finding.warnings.append(
+                            f"ifc 3D hard clash ({cl['a_family']} vs {cl['b_family']}): "
+                            f"{cl['a_type']} '{cl['a']}' <-> {cl['b_type']} '{cl['b']}' "
+                            f"(overlap={cl['ox']:.2f}x{cl['oy']:.2f}x{cl['oz']:.2f}m, vol={cl['vol_m3']:.4f}m3)"
+                        )
+                    # Strip internal entity IDs before storing compact summary payload
+                    compact_prods = [
+                        {k: v for k, v in it.items() if k != "id"}
+                        for it in spatial_items[:40]
+                    ]
                     finding.details["ifc_spatial"] = {
                         "unit_scale_m": unit_scale_m,
                         "product_count": len(body_prods),
+                        "products_checked": checked_count,
+                        "family_counts": fam_counts,
                         "scene_bbox": [round(sx0, 3), round(sy0, 3), round(sz0, 3), round(sx1, 3), round(sy1, 3), round(sz1, 3)],
                         "scene_extent_m": round(max(sx1 - sx0, sy1 - sy0), 3),
-                        "products": spatial_items,
+                        "products": compact_prods,
                         "overlaps": overlaps[:10],
+                        "cross_category_overlaps": cross_overlaps[:10],
+                        "cross_category_overlap_count": len(cross_overlaps),
+                        "clashes_3d": clashes_3d[:10],
+                        "clash_3d_count": len(clashes_3d),
                         "closest_pairs": clearances[:6],
                     }
                 if geom_errs:
                     finding.errors.append(
-                        f"ifc 3D geometry tessellation failed on {len(geom_errs)}/{min(len(body_prods), 40)} Body product(s): {'; '.join(geom_errs[:4])}"
+                        f"ifc 3D geometry tessellation failed on {len(geom_errs)}/{max(checked_count, 1)} Body product(s): {'; '.join(geom_errs[:4])}"
                     )
         except ImportError:
             pass
@@ -997,7 +1862,15 @@ def _check_dxf(path: pathlib.Path, finding: ArtifactFinding) -> None:
         finding.errors.append(f"dxf failed to parse: {exc}")
 
 
-def _check_zip(path: pathlib.Path, finding: ArtifactFinding) -> None:
+def _check_zip(
+    path: pathlib.Path,
+    finding: ArtifactFinding,
+    *,
+    template_baselines: list[dict[str, Any]] | None = None,
+) -> None:
+    baselines = list(template_baselines or [])
+    if not baselines:
+        baselines = _discover_local_xlsx_templates(path)
     try:
         with zipfile.ZipFile(path, "r") as zf:
             bad = zf.testzip()
@@ -1016,57 +1889,28 @@ def _check_zip(path: pathlib.Path, finding: ArtifactFinding) -> None:
                     f"zip contains empty 0-byte member(s): {', '.join(empty_members[:5])}"
                 )
             # Deep inside-ZIP inspection for common engineering deliverables
-            import io
             for info in infos:
                 if info.file_size == 0 or info.file_size > 40 * 1024 * 1024:
                     continue
                 mext = pathlib.Path(info.filename).suffix.lower()
                 if mext == ".xlsx":
-                    try:
-                        import openpyxl  # type: ignore
-                        raw = zf.read(info.filename)
-                        wb = openpyxl.load_workbook(io.BytesIO(raw), data_only=True)
-                        wb_f = openpyxl.load_workbook(io.BytesIO(raw), data_only=False)
-                        errs: list[str] = []
-                        uncached: list[str] = []
-                        phs: list[str] = []
-                        non_empty = 0
-                        for sn in wb.sheetnames:
-                            ws_v, ws_f = wb[sn], wb_f[sn]
-                            for r_i, row in enumerate(ws_v.iter_rows(values_only=False), start=1):
-                                for c_i, cell in enumerate(row, start=1):
-                                    val = cell.value
-                                    raw_v = ws_f.cell(r_i, c_i).value
-                                    if val is not None and val != "":
-                                        non_empty += 1
-                                    elif isinstance(raw_v, str) and raw_v.startswith("="):
-                                        uncached.append(f"{info.filename}:{sn}!{cell.coordinate}")
-                                    if isinstance(val, float) and not math.isfinite(val):
-                                        errs.append(f"{info.filename}:{sn}!{cell.coordinate}={val}")
-                                    elif isinstance(val, str):
-                                        sv = val.strip()
-                                        if sv in EXCEL_ERROR_TOKENS or _CSV_NONFINITE_RE.match(sv):
-                                            errs.append(f"{info.filename}:{sn}!{cell.coordinate}={sv}")
-                                        elif PLACEHOLDER_CELL_RE.match(sv):
-                                            phs.append(f"{info.filename}:{sn}!{cell.coordinate}={sv}")
-                        if non_empty == 0:
-                            finding.errors.append(f"zip member {info.filename} has 0 non-empty cached cells")
-                        if uncached:
-                            finding.errors.append(
-                                f"zip member {info.filename} has {len(uncached)} uncached formula(s) reading None under data_only=True ({', '.join(uncached[:6])})"
-                            )
-                        if errs:
-                            finding.errors.append(
-                                f"zip member {info.filename} has {len(errs)} Excel formula error(s): {', '.join(errs[:8])}"
-                            )
-                        if phs:
-                            finding.errors.append(
-                                f"zip member {info.filename} has {len(phs)} unresolved placeholder(s): {', '.join(phs[:6])}"
-                            )
-                    except ImportError:
-                        pass
-                    except Exception as exc:
-                        finding.errors.append(f"zip member {info.filename} failed xlsx parse: {exc}")
+                    sub_det: dict[str, Any] = {}
+                    _audit_xlsx_bytes(
+                        zf.read(info.filename),
+                        f"zip member {info.filename}",
+                        finding.errors,
+                        finding.warnings,
+                        sub_det,
+                        source_path=None,
+                        member_name=info.filename,
+                        template_baselines=baselines,
+                    )
+                    if sub_det.get("sheets"):
+                        finding.details.setdefault("zip_xlsx_sheets", {})[info.filename] = sub_det["sheets"][:20]
+                    if sub_det.get("xlsx_uniform_tables"):
+                        finding.details.setdefault("xlsx_uniform_tables", []).extend(
+                            sub_det["xlsx_uniform_tables"][:10]
+                        )
                 elif mext == ".docx":
                     _audit_docx_bytes(zf.read(info.filename), f"zip:{info.filename}", finding.errors)
                 elif mext == ".dxf":
@@ -1177,9 +2021,17 @@ def _check_py_deliverable(path: pathlib.Path, finding: ArtifactFinding) -> None:
                 sub = audit_local_file(tmp_out)
                 for e in sub.errors:
                     finding.errors.append(f"generated {out_name}: {e}")
+                for w in sub.warnings:
+                    finding.warnings.append(f"generated {out_name}: {w}")
+                if "ifc_spatial" in sub.details and "ifc_spatial" not in finding.details:
+                    finding.details["ifc_spatial"] = sub.details["ifc_spatial"]
 
 
-def audit_local_file(path: str | pathlib.Path) -> ArtifactFinding:
+def audit_local_file(
+    path: str | pathlib.Path,
+    *,
+    template_baselines: dict[str, list[str]] | list[dict[str, Any]] | None = None,
+) -> ArtifactFinding:
     """Runs deterministic format and integrity checks on a single local file."""
     p = pathlib.Path(path)
     finding = ArtifactFinding(path=str(p), ok=False)
@@ -1204,11 +2056,12 @@ def audit_local_file(path: str | pathlib.Path) -> ArtifactFinding:
         )
         return finding
 
+    norm_baselines = _normalize_template_baselines(template_baselines)
     ext = p.suffix.lower()
     if ext == ".zip":
-        _check_zip(p, finding)
+        _check_zip(p, finding, template_baselines=norm_baselines)
     elif ext == ".xlsx":
-        _check_xlsx(p, finding)
+        _check_xlsx(p, finding, template_baselines=norm_baselines)
     elif ext == ".docx":
         _check_docx(p, finding)
     elif ext == ".pdf":
@@ -1233,9 +2086,11 @@ def audit_local_file(path: str | pathlib.Path) -> ArtifactFinding:
 
 def audit_local_deliverables(
     paths: list[str] | tuple[str, ...],
+    *,
+    template_baselines: dict[str, list[str]] | list[dict[str, Any]] | None = None,
 ) -> AuditReport:
     """Audits a list of local deliverable file paths."""
-    findings = [audit_local_file(p) for p in paths]
+    findings = [audit_local_file(p, template_baselines=template_baselines) for p in paths]
     passed = all(f.ok for f in findings) if findings else True
     return AuditReport(passed=passed, findings=findings)
 
@@ -1366,6 +2221,11 @@ for f in files:
 eml_ledger.sort(key=lambda e: (e["ts"] == 0.0, e["ts"], e["path"]))
 
 xlsx_sheets = []
+_opx = None
+try:
+    import openpyxl as _opx
+except Exception:
+    _opx = None
 for f in files:
     if len(xlsx_sheets) >= 25:
         break
@@ -1378,7 +2238,27 @@ for f in files:
                     names = [el.attrib.get("name", "") for el in xroot.iter() if el.tag.endswith("}sheet") or el.tag == "sheet"]
                     names = [n for n in names if n]
                     if names:
-                        xlsx_sheets.append({"path": fp, "sheets": names[:25]})
+                        entry_x = {"path": fp, "sheets": names[:25]}
+                        low_fp = fp.lower()
+                        if _opx is not None and f["size"] <= 2 * 1024 * 1024 and any(k in low_fp for k in ("template", "blank", "starter", "/forms/")):
+                            try:
+                                wb_h = _opx.load_workbook(fp, read_only=True, data_only=True)
+                                hdrs = {}
+                                for sn in names[:15]:
+                                    if sn not in wb_h.sheetnames:
+                                        continue
+                                    ws_h = wb_h[sn]
+                                    for r_i, row in enumerate(ws_h.iter_rows(min_row=1, max_row=5, max_col=30, values_only=True), start=1):
+                                        strs = [str(v).strip() for v in row if isinstance(v, str) and v.strip()]
+                                        if len(strs) >= 2 or (r_i == 1 and strs):
+                                            hdrs[sn] = strs[:25]
+                                            break
+                                wb_h.close()
+                                if hdrs:
+                                    entry_x["headers"] = hdrs
+                            except Exception:
+                                pass
+                        xlsx_sheets.append(entry_x)
         except Exception:
             pass
 
@@ -1425,16 +2305,96 @@ print(json.dumps({
     return f"PLE_WORKDIR={json.dumps(workdir)} python3 -c {json.dumps(py_code)}"
 
 
-def build_container_audit_script(paths: tuple[str, ...] | list[str]) -> str:
-    """Returns a self-contained container-side Python audit command (with deep inside-ZIP, uncached-formula, DOCX XML & isolated .py scratch checks)."""
+def build_container_audit_script(
+    paths: tuple[str, ...] | list[str],
+    *,
+    xlsx_templates: list[dict[str, Any]] | None = None,
+) -> str:
+    """Returns a self-contained container-side Python audit command (with deep inside-ZIP, uncached-formula, template-sheet/uniform-row XLSX, cross-category IFC4 2D/3D clash, DOCX XML & isolated .py scratch checks)."""
     py_code = r"""
-import csv, io, json, math, os, pathlib, py_compile, re, shutil, subprocess, sys, tempfile, xml.etree.ElementTree as ET, zipfile
+import csv, io, json, math, os, pathlib, posixpath, py_compile, re, shutil, subprocess, sys, tempfile, time, xml.etree.ElementTree as ET, zipfile
 
 paths = json.loads(os.environ["PLE_AUDIT_PATHS"])
+raw_tpls = json.loads(os.environ.get("PLE_XLSX_TEMPLATES") or "[]")
 ERR_TOKS = {"#REF!", "#DIV/0!", "#VALUE!", "#NAME?", "#N/A", "#NUM!", "#NULL!"}
 PH_RE = re.compile(r"^\s*(tbd|tba|todo|xxx+|\?\?\+)\s*$", re.I)
 INLINE_PH_RE = re.compile(r"(?:\[\s*(?:tbd|tba|todo|xxx+|insert\b[^\]]{0,40})\s*\]|<<\s*(?:tbd|tba|todo|insert\b[^>]{0,40})\s*>>|\{\{\s*[A-Za-z0-9_.-]{2,40}\s*\}\})", re.I)
 NONFIN_RE = re.compile(r"^\s*(?:nan|[+-]?inf(?:inity)?)\s*$", re.I)
+TPL_DIR_RE = re.compile(r"(?:^|[\\/])(?:templates?|starters?|forms?)(?:[\\/]|$)", re.I)
+TPL_NAME_RE = re.compile(r"(?:^|[_\-\s])(template|blank|starter|form)(?:[_\-\s]|$)", re.I)
+ID_COL_RE = re.compile(r"^(?:id|no|num|number|index|idx|row|seq|phase|year|rev|revision|code|flag|status|type|class|tier|level|grade|item|line|sheet|zone|mark|tag)$|(?:^|_)(?:id|no|idx|code|flag|phase|year|rev|num)$", re.I)
+DEF_BLANK_SHEETS = {"sheet", "sheet1"}
+CIRC_HINT_RE = re.compile(r"(?:^|[^a-z])(road|roadway|pavement|corridor|driveway|lane|walkway|sidewalk|apron|parking|circulation|pad|haul|pathway|access[_\s-]?way|fire[_\s-]?lane)(?:$|[^a-z])", re.I)
+BLDG_HINT_RE = re.compile(r"(?:^|[^a-z])(building|massing|facility|hall|plant|structure|block|wing|annex|tower)(?:$|[^a-z])", re.I)
+CIRC_TYPES = {"IfcRoad", "IfcRoadPart", "IfcPavement", "IfcCourse", "IfcCivilElement", "IfcGeographicElement", "IfcTransportElement", "IfcBridge", "IfcBridgePart", "IfcRailway", "IfcRailwayPart"}
+STRUCT_TYPES = {"IfcBeam", "IfcBeamStandardCase", "IfcColumn", "IfcColumnStandardCase", "IfcSlab", "IfcSlabStandardCase", "IfcWall", "IfcWallStandardCase", "IfcFooting", "IfcPile", "IfcMember", "IfcMemberStandardCase", "IfcPlate", "IfcPlateStandardCase", "IfcRoof", "IfcStair", "IfcStairFlight", "IfcRamp", "IfcRampFlight", "IfcRailing"}
+ZONE_TYPES = {"IfcSpace", "IfcZone", "IfcOpeningElement", "IfcOpeningStandardCase", "IfcVirtualElement", "IfcGrid", "IfcAnnotation", "IfcBuildingStorey"}
+FINISH_TYPES = {"IfcCovering", "IfcDoor", "IfcDoorStandardCase", "IfcWindow", "IfcWindowStandardCase", "IfcCurtainWall"}
+
+def _norm_xlsx_stem(name_or_path):
+    base = posixpath.basename(str(name_or_path).replace("\\", "/")).lower()
+    if base.endswith(".xlsx"):
+        base = base[:-5]
+    c = re.sub(r"(?:^|[_\-\s]+)(?:template|blank|starter|form)(?=$|[_\-\s]+)", "_", base)
+    c = re.sub(r"[_\-\s]+", "_", c).strip("_")
+    return c or base
+
+def _is_tpl_xlsx(path_str):
+    norm = str(path_str).replace("\\", "/")
+    base = posixpath.basename(norm)
+    stem = base[:-5] if base.lower().endswith(".xlsx") else base
+    return bool(TPL_DIR_RE.search(norm) or TPL_NAME_RE.search(stem))
+
+def _discover_tpls(target_p):
+    out_t, seen = [], set()
+    try:
+        treal = os.path.realpath(str(target_p))
+    except OSError:
+        treal = str(target_p)
+    cur = target_p.parent
+    for _ in range(3):
+        if not cur or not cur.exists() or cur == cur.parent:
+            break
+        cdirs = [cur] + [cur / nm for nm in ("templates", "template", "starters", "starter", "forms") if (cur / nm).is_dir()]
+        for d in cdirs:
+            try:
+                for cand in sorted(d.glob("*.xlsx")):
+                    rp = os.path.realpath(str(cand))
+                    if rp == treal or rp in seen or not _is_tpl_xlsx(str(cand)):
+                        continue
+                    try:
+                        with zipfile.ZipFile(cand, "r") as zf:
+                            if "xl/workbook.xml" in zf.namelist():
+                                xr = ET.fromstring(zf.read("xl/workbook.xml"))
+                                sns = [el.attrib.get("name", "") for el in xr.iter() if el.tag.endswith("}sheet") or el.tag == "sheet"]
+                                sns = [s for s in sns if s][:30]
+                                if sns:
+                                    seen.add(rp)
+                                    out_t.append({"path": str(cand), "sheets": sns, "headers": {}})
+                    except Exception:
+                        pass
+            except OSError:
+                pass
+        cur = cur.parent
+    return out_t
+
+def _match_tpl(src_path, member_name, baselines):
+    if not baselines:
+        return None
+    if src_path:
+        ns = posixpath.normpath(str(src_path).replace("\\", "/"))
+        for b in baselines:
+            bp = posixpath.normpath(str(b.get("path") or "").replace("\\", "/"))
+            if bp and bp == ns:
+                return b
+    tstem = _norm_xlsx_stem(member_name)
+    if not tstem:
+        return None
+    for b in baselines:
+        bp = str(b.get("path") or "")
+        if _is_tpl_xlsx(bp) and _norm_xlsx_stem(bp) == tstem:
+            return b
+    return None
 
 def find_misplaced_matches(target_raw):
     bname = os.path.basename(target_raw)
@@ -1495,21 +2455,39 @@ def audit_csv_bytes(raw_bytes, label, errors):
     if phs:
         errors.append(f"{label}: csv unresolved placeholders {', '.join(phs[:6])}")
 
-def audit_xlsx_bytes(raw_bytes, label, errors):
+def audit_xlsx_bytes(raw_bytes, label, errors, warnings=None, details=None, src_path=None, member_name=None, baselines=None):
+    warns = warnings if warnings is not None else []
     try:
         import openpyxl
         wb_v = openpyxl.load_workbook(io.BytesIO(raw_bytes), data_only=True)
         wb_f = openpyxl.load_workbook(io.BytesIO(raw_bytes), data_only=False)
+        sheetnames = list(wb_v.sheetnames)
+        if details is not None and "sheets" not in details:
+            details["sheets"] = sheetnames
+        if not sheetnames:
+            errors.append(f"{label}: xlsx has zero worksheets")
+            return
         errs, uncached, phs, nonfin = [], [], [], []
         non_empty = 0
-        for sn in wb_v.sheetnames:
+        s_counts, s_top = {}, {}
+        unif_out = []
+        for sn in sheetnames:
             ws_v, ws_f = wb_v[sn], wb_f[sn]
+            sc = 0
+            rvals = []
+            ttoks = set()
             for r_i, row in enumerate(ws_v.iter_rows(values_only=False), start=1):
+                rv_list, rhas = [], False
                 for c_i, c in enumerate(row, start=1):
                     v = c.value
                     rv = ws_f.cell(r_i, c_i).value
+                    rv_list.append(v)
                     if v is not None and v != "":
                         non_empty += 1
+                        sc += 1
+                        rhas = True
+                        if r_i <= 5 and isinstance(v, str):
+                            ttoks.add(v.strip().lower())
                     elif isinstance(rv, str) and rv.startswith("="):
                         uncached.append(f"{sn}!{c.coordinate}")
                     if isinstance(v, float) and not math.isfinite(v):
@@ -1522,6 +2500,67 @@ def audit_xlsx_bytes(raw_bytes, label, errors):
                             nonfin.append(f"{sn}!{c.coordinate}={sv}")
                         elif PH_RE.match(sv):
                             phs.append(f"{sn}!{c.coordinate}={sv}")
+                if rhas:
+                    rvals.append(rv_list)
+            s_counts[sn] = sc
+            s_top[sn] = ttoks
+            if len(rvals) >= 6:
+                h_idx = 0
+                for ri in range(min(5, len(rvals))):
+                    if sum(1 for v in rvals[ri] if isinstance(v, str) and v.strip()) >= 2:
+                        h_idx = ri
+                        break
+                hrow = rvals[h_idx]
+                drows = rvals[h_idx + 1:]
+                if len(drows) >= 5:
+                    mcols = max((len(r) for r in drows), default=0)
+                    ucols, ntot = [], 0
+                    for ci in range(mcols):
+                        hr = hrow[ci] if ci < len(hrow) else None
+                        hs = str(hr).strip() if isinstance(hr, str) and hr.strip() else f"col_{ci + 1}"
+                        if ID_COL_RE.match(hs.replace(" ", "_").lower()):
+                            continue
+                        cvals = [r[ci] for r in drows if ci < len(r) and r[ci] is not None and r[ci] != ""]
+                        if len(cvals) < 5:
+                            continue
+                        nums = [float(v) for v in cvals if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(float(v))]
+                        if len(nums) < 5 or len(nums) < 0.8 * len(cvals):
+                            continue
+                        ntot += 1
+                        uq = {round(x, 6) for x in nums}
+                        if len(uq) == 1:
+                            cv = next(iter(uq))
+                            if cv != 0.0:
+                                ucols.append((hs, cv, len(nums)))
+                    if len(ucols) >= 2 or (len(drows) >= 10 and ntot == 1 and len(ucols) == 1):
+                        cdesc = ", ".join(f"{c}={v:g}" for c, v, _ in ucols[:6])
+                        warns.append(f"{label}: sheet '{sn}' ({len(drows)} data rows) has suspiciously uniform constant numeric column(s) ({cdesc}) — verify values are physically computed rather than repeated placeholders")
+                        unif_out.append({"sheet": sn, "rows": len(drows), "columns": [{"col": c, "value": v, "count": n} for c, v, n in ucols[:6]]})
+        if details is not None and unif_out:
+            details.setdefault("xlsx_uniform_tables", []).extend(unif_out[:10])
+        mtpl = _match_tpl(src_path, member_name or label, baselines or [])
+        if mtpl is not None:
+            tsheets = [str(s) for s in (mtpl.get("sheets") or []) if s]
+            tname = posixpath.basename(str(mtpl.get("path") or "template.xlsx").replace("\\", "/"))
+            miss = [s for s in tsheets if s not in sheetnames]
+            if miss:
+                errors.append(f"{label}: missing {len(miss)} required template sheet(s) from '{tname}': {miss[:10]} (found: {sheetnames[:12]})")
+            bextra = [s for s in sheetnames if s not in tsheets and s_counts.get(s, 0) == 0]
+            if bextra:
+                warns.append(f"{label}: contains blank extra/default sheet(s) {bextra[:4]} not present in template '{tname}' — workbook appears recreated from scratch instead of loading template")
+            thdrs = mtpl.get("headers") or {}
+            if isinstance(thdrs, dict):
+                for sn, rh in thdrs.items():
+                    if sn not in sheetnames or not isinstance(rh, list) or len(rh) < 2:
+                        continue
+                    pres = s_top.get(sn) or set()
+                    mh = [h for h in rh if str(h).strip().lower() not in pres]
+                    if len(mh) >= max(2, (len(rh) + 1) // 2):
+                        warns.append(f"{label}: sheet '{sn}' missing {len(mh)}/{len(rh)} template header(s) from '{tname}': {mh[:6]}")
+        elif len(sheetnames) >= 2:
+            bdef = [s for s in sheetnames if s.strip().lower() in DEF_BLANK_SHEETS and s_counts.get(s, 0) == 0]
+            if bdef:
+                warns.append(f"{label}: contains empty default worksheet(s) {bdef} (0 non-empty cells) alongside populated tabs — verify workbook was not recreated from scratch missing template schema")
         if non_empty == 0:
             errors.append(f"{label}: 0 non-empty cached cells")
         if uncached:
@@ -1601,6 +2640,211 @@ def _has_3d_body(prod):
             return True
     return False
 
+def _is_a_safe(ent, tname):
+    try:
+        return bool(ent.is_a(tname))
+    except Exception:
+        return False
+
+def _classify_fam(pr):
+    pt = pr.is_a()
+    if pt == "IfcSite":
+        return "site_boundary"
+    if pt in ZONE_TYPES or _is_a_safe(pr, "IfcSpace") or _is_a_safe(pr, "IfcOpeningElement"):
+        return "spatial_zone"
+    if pt in FINISH_TYPES or _is_a_safe(pr, "IfcCovering"):
+        return "finish"
+    if pt == "IfcBuilding" or _is_a_safe(pr, "IfcBuilding"):
+        return "building"
+    if pt in CIRC_TYPES or _is_a_safe(pr, "IfcCivilElement") or _is_a_safe(pr, "IfcGeographicElement") or _is_a_safe(pr, "IfcTransportElement"):
+        return "civil_circulation"
+    lt = pt.lower()
+    if _is_a_safe(pr, "IfcDistributionElement") or any(k in lt for k in ("pipe", "duct", "cable", "flow", "distribution", "terminal", "fitting", "conduit", "busbar")):
+        return "mep_flow"
+    if pt in STRUCT_TYPES or any(_is_a_safe(pr, t) for t in ("IfcBeam", "IfcColumn", "IfcSlab", "IfcWall", "IfcFooting", "IfcPile", "IfcMember", "IfcPlate", "IfcRoof")):
+        return "structural"
+    if _is_a_safe(pr, "IfcFurnishingElement") or "furniture" in lt:
+        return "equipment_furniture"
+    if pt in ("IfcBuildingElementProxy", "IfcProxy") or _is_a_safe(pr, "IfcBuildingElementProxy"):
+        hint = " ".join(str(getattr(pr, a, "") or "") for a in ("ObjectType", "PredefinedType", "Name"))
+        if CIRC_HINT_RE.search(hint):
+            return "civil_circulation"
+        if BLDG_HINT_RE.search(hint):
+            return "building"
+    return "other"
+
+def _iter_ents(val):
+    if isinstance(val, (tuple, list)):
+        return tuple(x for x in val if hasattr(x, "id"))
+    return (val,) if hasattr(val, "id") else ()
+
+def _linked_pairs(m):
+    lk, pown = set(), {}
+    def _add(a, b):
+        if not (hasattr(a, "id") and hasattr(b, "id")):
+            return
+        ia, ib = int(a.id()), int(b.id())
+        if ia != ib:
+            lk.add((ia, ib) if ia < ib else (ib, ia))
+    for rt in ("IfcRelAggregates", "IfcRelNests"):
+        try:
+            rels = m.by_type(rt)
+        except Exception:
+            rels = ()
+        for rel in rels:
+            par = getattr(rel, "RelatingObject", None)
+            for ch in _iter_ents(getattr(rel, "RelatedObjects", None)):
+                _add(par, ch)
+                if hasattr(par, "id") and _is_a_safe(ch, "IfcPort"):
+                    pown[int(ch.id())] = int(par.id())
+    try:
+        for rel in m.by_type("IfcRelContainedInSpatialStructure"):
+            par = getattr(rel, "RelatingStructure", None)
+            for ch in _iter_ents(getattr(rel, "RelatedElements", None)):
+                _add(par, ch)
+    except Exception:
+        pass
+    try:
+        for rel in m.by_type("IfcRelConnectsPortToElement"):
+            pt, el = getattr(rel, "RelatingPort", None), getattr(rel, "RelatedElement", None)
+            if hasattr(pt, "id") and hasattr(el, "id"):
+                pown[int(pt.id())] = int(el.id())
+                _add(pt, el)
+    except Exception:
+        pass
+    try:
+        for rel in m.by_type("IfcRelConnectsPorts"):
+            p1, p2 = getattr(rel, "RelatingPort", None), getattr(rel, "RelatedPort", None)
+            if hasattr(p1, "id") and hasattr(p2, "id"):
+                o1, o2 = pown.get(int(p1.id())), pown.get(int(p2.id()))
+                if o1 is not None and o2 is not None and o1 != o2:
+                    lk.add((o1, o2) if o1 < o2 else (o2, o1))
+            rz = getattr(rel, "RealizingElement", None)
+            if hasattr(rz, "id"):
+                for p in (p1, p2):
+                    if hasattr(p, "id") and int(p.id()) in pown:
+                        o, ir = pown[int(p.id())], int(rz.id())
+                        if o != ir:
+                            lk.add((o, ir) if o < ir else (ir, o))
+    except Exception:
+        pass
+    for rt, aa, ba in (("IfcRelConnectsElements", "RelatingElement", "RelatedElement"), ("IfcRelVoidsElement", "RelatingBuildingElement", "RelatedOpeningElement"), ("IfcRelFillsElement", "RelatingOpeningElement", "RelatedBuildingElement")):
+        try:
+            rels = m.by_type(rt)
+        except Exception:
+            rels = ()
+        for rel in rels:
+            _add(getattr(rel, aa, None), getattr(rel, ba, None))
+            for rz in _iter_ents(getattr(rel, "RealizingElements", None)):
+                _add(getattr(rel, aa, None), rz)
+                _add(getattr(rel, ba, None), rz)
+    return lk
+
+def _extract_pset_corridors(m, has_sh):
+    out_c = []
+    if has_sh:
+        from shapely.geometry import LineString as _ShLS, Polygon as _ShPoly
+    else:
+        _ShLS = _ShPoly = None
+    def _pxy(rg):
+        if not isinstance(rg, list) or len(rg) < 2:
+            return None
+        pts = []
+        for p in rg:
+            if not isinstance(p, (list, tuple)) or len(p) < 2:
+                return None
+            x, y = p[0], p[1]
+            if not isinstance(x, (int, float)) or isinstance(x, bool) or not isinstance(y, (int, float)) or isinstance(y, bool):
+                return None
+            fx, fy = float(x), float(y)
+            if not (math.isfinite(fx) and math.isfinite(fy)):
+                return None
+            pts.append((fx, fy))
+        return pts if len(pts) >= 2 else None
+    def _collect(obj, depth=0):
+        if depth > 2 or len(out_c) >= 120:
+            return
+        if isinstance(obj, list):
+            for el in obj:
+                if isinstance(el, dict):
+                    rg = None
+                    for gk in ("geom", "polyline", "points", "coords", "path", "vertices"):
+                        if isinstance(el.get(gk), list):
+                            rg = el[gk]
+                            break
+                    pts = _pxy(rg) if rg is not None else None
+                    if pts is None:
+                        continue
+                    w = 0.0
+                    for wk in ("width_m", "width", "corridor_width", "lane_width"):
+                        wv = el.get(wk)
+                        if isinstance(wv, (int, float)) and not isinstance(wv, bool) and math.isfinite(float(wv)) and float(wv) > 0.0:
+                            w = float(wv)
+                            break
+                    ct = str(el.get("type") or el.get("category") or el.get("kind") or "corridor")
+                    is_cl = len(pts) >= 4 and pts[0] == pts[-1]
+                    if w <= 0.0 and not (is_cl and CIRC_HINT_RE.search(ct)):
+                        continue
+                    cid = str(el.get("id") or el.get("name") or f"corridor_{len(out_c) + 1}")
+                    xs = [q[0] for q in pts]; ys = [q[1] for q in pts]
+                    pad = w / 2.0 if w > 0.0 else 0.0
+                    x0, x1, y0, y1 = min(xs) - pad, max(xs) + pad, min(ys) - pad, max(ys) + pad
+                    fp, am2 = None, (x1 - x0) * (y1 - y0)
+                    if has_sh:
+                        try:
+                            fp = _ShLS(pts).buffer(w / 2.0, cap_style=2, join_style=2) if w > 0.0 else _ShPoly(pts)
+                            if fp is not None and not fp.is_valid:
+                                fp = fp.buffer(0)
+                            if fp is not None and not fp.is_empty:
+                                b = fp.bounds
+                                x0, y0, x1, y1 = float(b[0]), float(b[1]), float(b[2]), float(b[3])
+                                am2 = float(fp.area)
+                        except Exception:
+                            fp = None
+                    out_c.append(({"id": None, "type": f"PsetCorridor({ct})", "name": cid, "family": "civil_circulation", "bbox": [round(x0, 3), round(y0, 3), 0.0, round(x1, 3), round(y1, 3), 0.0], "dx": round(x1 - x0, 3), "dy": round(y1 - y0, 3), "dz": 0.0, "area_m2": round(am2, 3), "bbox_area_m2": round((x1 - x0) * (y1 - y0), 3), "storeys": 0}, fp))
+        elif isinstance(obj, dict):
+            for v in obj.values():
+                if isinstance(v, (list, dict)):
+                    _collect(v, depth + 1)
+    try:
+        rels = m.by_type("IfcRelDefinesByProperties")
+    except Exception:
+        rels = ()
+    for rel in rels:
+        objs = _iter_ents(getattr(rel, "RelatedObjects", None))
+        if not any(_is_a_safe(o, "IfcSite") or _is_a_safe(o, "IfcProject") for o in objs):
+            continue
+        pdef = getattr(rel, "RelatingPropertyDefinition", None)
+        if not hasattr(pdef, "id") or not _is_a_safe(pdef, "IfcPropertySet"):
+            continue
+        for prop in _iter_ents(getattr(pdef, "HasProperties", None)):
+            nv = getattr(prop, "NominalValue", None)
+            val = getattr(nv, "wrappedValue", None) if nv is not None else None
+            if isinstance(val, str) and len(val) <= 2 * 1024 * 1024:
+                sv = val.strip()
+                if sv.startswith("{") or sv.startswith("["):
+                    try:
+                        _collect(json.loads(sv), 0)
+                    except Exception:
+                        pass
+    return out_c
+
+def _trade_tok(t):
+    lt = t.lower()
+    for k in ("pipe", "duct", "cablecarrier", "cable", "flow"):
+        if k in lt:
+            return k
+    return lt
+
+def _adj_fit_touch(a, b, ox, oy, oz):
+    ta, tb = str(a.get("type", "")), str(b.get("type", ""))
+    af, bf = ("fitting" in ta.lower()), ("fitting" in tb.lower())
+    if not (af ^ bf) or _trade_tok(ta) != _trade_tok(tb):
+        return False
+    seg = b if af else a
+    ld = max(float(seg.get("dx", 0.0)), float(seg.get("dy", 0.0)), float(seg.get("dz", 0.0)))
+    return ld > 0.0 and min(ox, oy, oz) <= min(0.15, ld * 0.15)
+
 def audit_ifc_file(fp, label, errors, details=None, warnings=None):
     raw_b = pathlib.Path(fp).read_bytes()
     head = raw_b[:256].decode("utf-8", errors="replace")
@@ -1672,14 +2916,15 @@ def audit_ifc_file(fp, label, errors, details=None, warnings=None):
             storey_counts = {}
             for rel in m.by_type("IfcRelAggregates"):
                 parent = getattr(rel, "RelatingObject", None)
-                if parent is not None and parent.is_a("IfcBuilding"):
-                    st_cnt = sum(1 for ch in (getattr(rel, "RelatedObjects", None) or ()) if ch.is_a("IfcBuildingStorey"))
+                if hasattr(parent, "id") and _is_a_safe(parent, "IfcBuilding"):
+                    st_cnt = sum(1 for ch in _iter_ents(getattr(rel, "RelatedObjects", None)) if _is_a_safe(ch, "IfcBuildingStorey"))
                     if st_cnt:
                         storey_counts[parent.id()] = storey_counts.get(parent.id(), 0) + st_cnt
-            def _pk(pr):
-                rk = 0 if pr.is_a("IfcBuilding") else (1 if pr.is_a("IfcBuildingStorey") else (2 if pr.is_a("IfcSpace") else 3))
-                return (rk, str(getattr(pr, "Name", "") or ""), int(pr.id()))
-            body_prods = sorted((pr for pr in prods if _has_3d_body(pr)), key=_pk)
+            lk_pairs = _linked_pairs(m)
+            frank = {"building": 0, "civil_circulation": 1, "mep_flow": 2, "structural": 3, "equipment_furniture": 4, "other": 5, "finish": 6, "spatial_zone": 7, "site_boundary": 8}
+            body_raw = [pr for pr in prods if _has_3d_body(pr)]
+            pfams = {int(pr.id()): _classify_fam(pr) for pr in body_raw}
+            body_prods = sorted(body_raw, key=lambda pr: (frank.get(pfams.get(int(pr.id()), "other"), 5), str(getattr(pr, "Name", "") or ""), int(pr.id())))
             if body_prods:
                 settings = ifcopenshell.geom.settings()
                 try:
@@ -1696,8 +2941,14 @@ def audit_ifc_file(fp, label, errors, details=None, warnings=None):
                 except ImportError:
                     has_sh = False
                 gerrs, sitems, pmap = [], [], []
-                for pr in body_prods[:40]:
+                checked_n, t0_g = 0, time.monotonic()
+                exact_all = len(body_prods) <= 80
+                for pr in body_prods[:500]:
+                    if checked_n >= 40 and (time.monotonic() - t0_g) > 12.0:
+                        break
+                    checked_n += 1
                     pname = str(getattr(pr, "Name", "") or f"#{pr.id()}")
+                    fam = pfams.get(int(pr.id()), "other")
                     try:
                         sh = ifcopenshell.geom.create_shape(settings, pr)
                         verts = getattr(sh.geometry, "verts", ())
@@ -1713,7 +2964,7 @@ def audit_ifc_file(fp, label, errors, details=None, warnings=None):
                         fpoly, area_m2 = None, bbox_a
                         if has_sh:
                             try:
-                                if faces and len(faces) <= 9000:
+                                if (exact_all or fam in ("building", "civil_circulation")) and faces and len(faces) <= 9000:
                                     tris = []
                                     for fi in range(0, len(faces) - 2, 3):
                                         p0, p1, p2 = pts[faces[fi]], pts[faces[fi + 1]], pts[faces[fi + 2]]
@@ -1733,7 +2984,7 @@ def audit_ifc_file(fp, label, errors, details=None, warnings=None):
                         if (dz <= 1e-6 or area_m2 <= 1e-6) and warnings is not None:
                             warnings.append(f"{label}: ifc degenerate geometry on {pr.is_a()} '{pname}' (dz={dz:.4f}m, area={area_m2:.4f}m2)")
                         sitems.append({
-                            "type": pr.is_a(), "name": pname,
+                            "id": int(pr.id()), "type": pr.is_a(), "name": pname, "family": fam,
                             "bbox": [round(x0, 3), round(y0, 3), round(z0, 3), round(x1, 3), round(y1, 3), round(z1, 3)],
                             "dx": round(dx, 3), "dy": round(dy, 3), "dz": round(dz, 3),
                             "area_m2": round(area_m2, 3), "bbox_area_m2": round(bbox_a, 3),
@@ -1742,52 +2993,122 @@ def audit_ifc_file(fp, label, errors, details=None, warnings=None):
                         pmap.append(fpoly)
                     except Exception as gexc:
                         gerrs.append(f"{pr.is_a()}({pname}): {str(gexc)[:110]}")
+                pcorr = _extract_pset_corridors(m, has_sh)
                 if sitems:
                     sx0 = min(it["bbox"][0] for it in sitems); sy0 = min(it["bbox"][1] for it in sitems); sz0 = min(it["bbox"][2] for it in sitems)
                     sx1 = max(it["bbox"][3] for it in sitems); sy1 = max(it["bbox"][4] for it in sitems); sz1 = max(it["bbox"][5] for it in sitems)
-                    b_idxs = [i for i, it in enumerate(sitems) if it["type"] == "IfcBuilding"]
-                    b_mode = len(b_idxs) >= 2
-                    p_idxs = b_idxs if b_mode else (list(range(len(sitems))) if len(sitems) <= 30 else [])
+                    fcounts = {}
+                    for it in sitems:
+                        fcounts[it["family"]] = fcounts.get(it["family"], 0) + 1
+                    for ci, _ in pcorr:
+                        fcounts[ci["family"]] = fcounts.get(ci["family"], 0) + 1
+                    b_idxs = [i for i, it in enumerate(sitems) if it["family"] == "building"]
                     ovs, cls = [], []
-                    for ii in range(len(p_idxs)):
-                        ia = p_idxs[ii]; a = sitems[ia]; ba = a["bbox"]; pa = pmap[ia]
-                        for jj in range(ii + 1, len(p_idxs)):
-                            ib = p_idxs[jj]; b = sitems[ib]; bb = b["bbox"]; pb = pmap[ib]
-                            if not b_mode and (min(ba[5], bb[5]) - max(ba[2], bb[2])) <= 0.005:
-                                continue
-                            bx_o = max(0.0, min(ba[3], bb[3]) - max(ba[0], bb[0]))
-                            by_o = max(0.0, min(ba[4], bb[4]) - max(ba[1], bb[1]))
-                            ia_val, d_val = 0.0, None
-                            if pa is not None and pb is not None:
-                                try:
-                                    if bx_o > 0.0 and by_o > 0.0:
-                                        ia_val = float(pa.intersection(pb).area)
-                                    if b_mode:
+                    if len(b_idxs) >= 2:
+                        for ii in range(len(b_idxs)):
+                            ia = b_idxs[ii]; a = sitems[ia]; ba = a["bbox"]; pa = pmap[ia]
+                            for jj in range(ii + 1, len(b_idxs)):
+                                ib = b_idxs[jj]; b = sitems[ib]; bb = b["bbox"]; pb = pmap[ib]
+                                bx_o = max(0.0, min(ba[3], bb[3]) - max(ba[0], bb[0]))
+                                by_o = max(0.0, min(ba[4], bb[4]) - max(ba[1], bb[1]))
+                                ia_val, d_val = 0.0, None
+                                if pa is not None and pb is not None:
+                                    try:
+                                        if bx_o > 0.0 and by_o > 0.0:
+                                            ia_val = float(pa.intersection(pb).area)
                                         d_val = float(pa.distance(pb))
-                                except Exception:
+                                    except Exception:
+                                        ia_val = bx_o * by_o
+                                else:
                                     ia_val = bx_o * by_o
-                            else:
-                                ia_val = bx_o * by_o
-                                if b_mode:
                                     d_val = math.hypot(max(0.0, max(ba[0] - bb[3], bb[0] - ba[3])), max(0.0, max(ba[1] - bb[4], bb[1] - ba[4])))
-                            if ia_val > (0.05 if b_mode else 1e-4):
-                                ovs.append({"a": a["name"], "b": b["name"], "area_m2": round(ia_val, 3)})
-                            elif b_mode and d_val is not None:
-                                cls.append({"a": a["name"], "b": b["name"], "clearance_m": round(d_val, 3)})
+                                if ia_val > 0.05:
+                                    ovs.append({"a": a["name"], "b": b["name"], "area_m2": round(ia_val, 3)})
+                                elif d_val is not None:
+                                    cls.append({"a": a["name"], "b": b["name"], "clearance_m": round(d_val, 3)})
+                    covs = []
+                    centries = [(sitems[i], pmap[i]) for i, it in enumerate(sitems) if it["family"] == "civil_circulation"] + list(pcorr)
+                    if b_idxs and centries:
+                        for ci, cp in centries:
+                            bc, cid = ci["bbox"], ci.get("id")
+                            for ib in b_idxs:
+                                bi, bid = sitems[ib], sitems[ib].get("id")
+                                if cid is not None and bid is not None and ((cid, bid) if cid < bid else (bid, cid)) in lk_pairs:
+                                    continue
+                                bb = bi["bbox"]
+                                bx_o = max(0.0, min(bc[3], bb[3]) - max(bc[0], bb[0]))
+                                by_o = max(0.0, min(bc[4], bb[4]) - max(bc[1], bb[1]))
+                                if bx_o <= 0.0 or by_o <= 0.0:
+                                    continue
+                                pb = pmap[ib]
+                                if cp is not None and pb is not None:
+                                    try:
+                                        ia_v = float(cp.intersection(pb).area)
+                                    except Exception:
+                                        ia_v = bx_o * by_o
+                                else:
+                                    ia_v = bx_o * by_o
+                                if ia_v > 0.05:
+                                    covs.append({"a": ci["name"], "a_family": "civil_circulation", "a_type": ci["type"], "b": bi["name"], "b_family": "building", "b_type": bi["type"], "area_m2": round(ia_v, 3)})
+                    c3d = []
+                    celig = [i for i, it in enumerate(sitems) if it["family"] in ("mep_flow", "structural", "equipment_furniture")]
+                    if len(celig) >= 2:
+                        celig.sort(key=lambda idx: sitems[idx]["bbox"][0])
+                        for ii in range(len(celig)):
+                            ia = celig[ii]; a = sitems[ia]; ba = a["bbox"]; fa = a["family"]; pa = pmap[ia]; ida = a["id"]
+                            for jj in range(ii + 1, len(celig)):
+                                ib = celig[jj]; b = sitems[ib]; bb = b["bbox"]
+                                if bb[0] >= ba[3] - 0.01:
+                                    break
+                                fb = b["family"]
+                                if fa != "mep_flow" and fb != "mep_flow" and fa == fb:
+                                    continue
+                                idb = b["id"]
+                                if ((ida, idb) if ida < idb else (idb, ida)) in lk_pairs:
+                                    continue
+                                ox = min(ba[3], bb[3]) - max(ba[0], bb[0])
+                                oy = min(ba[4], bb[4]) - max(ba[1], bb[1])
+                                oz = min(ba[5], bb[5]) - max(ba[2], bb[2])
+                                ptol = 0.02 if (fa != "mep_flow" and fb != "mep_flow") else 0.01
+                                if ox <= ptol or oy <= ptol or oz <= ptol:
+                                    continue
+                                if fa == "mep_flow" and fb == "mep_flow" and _adj_fit_touch(a, b, ox, oy, oz):
+                                    continue
+                                pb = pmap[ib]
+                                xya = ox * oy
+                                if pa is not None and pb is not None:
+                                    try:
+                                        xya = float(pa.intersection(pb).area)
+                                    except Exception:
+                                        xya = ox * oy
+                                if xya <= 1e-4:
+                                    continue
+                                c3d.append({"a": a["name"], "a_family": fa, "a_type": a["type"], "b": b["name"], "b_family": fb, "b_type": b["type"], "ox": round(ox, 3), "oy": round(oy, 3), "oz": round(oz, 3), "vol_m3": round(xya * oz, 5)})
                     ovs.sort(key=lambda o: -o["area_m2"])
+                    covs.sort(key=lambda o: -o["area_m2"])
+                    c3d.sort(key=lambda c: -c["vol_m3"])
                     cls.sort(key=lambda c: c["clearance_m"])
                     if warnings is not None:
                         for ov in ovs[:6]:
                             warnings.append(f"{label}: ifc spatial overlap between '{ov['a']}' and '{ov['b']}' (2D overlap={ov['area_m2']:.2f} m2)")
+                        for cov in covs[:10]:
+                            warnings.append(f"{label}: ifc cross-category 2D overlap ({cov['a_family']} vs {cov['b_family']}): '{cov['a']}' intersects '{cov['b']}' (2D overlap={cov['area_m2']:.2f} m2)")
+                        for cl in c3d[:10]:
+                            warnings.append(f"{label}: ifc 3D hard clash ({cl['a_family']} vs {cl['b_family']}): {cl['a_type']} '{cl['a']}' <-> {cl['b_type']} '{cl['b']}' (overlap={cl['ox']:.2f}x{cl['oy']:.2f}x{cl['oz']:.2f}m, vol={cl['vol_m3']:.4f}m3)")
                     if details is not None:
+                        cprods = [{k: v for k, v in it.items() if k != "id"} for it in sitems[:40]]
                         details["ifc_spatial"] = {
-                            "unit_scale_m": unit_scale_m, "product_count": len(body_prods),
+                            "unit_scale_m": unit_scale_m, "product_count": len(body_prods), "products_checked": checked_n,
+                            "family_counts": fcounts,
                             "scene_bbox": [round(sx0, 3), round(sy0, 3), round(sz0, 3), round(sx1, 3), round(sy1, 3), round(sz1, 3)],
                             "scene_extent_m": round(max(sx1 - sx0, sy1 - sy0), 3),
-                            "products": sitems, "overlaps": ovs[:10], "closest_pairs": cls[:6],
+                            "products": cprods, "overlaps": ovs[:10],
+                            "cross_category_overlaps": covs[:10], "cross_category_overlap_count": len(covs),
+                            "clashes_3d": c3d[:10], "clash_3d_count": len(c3d),
+                            "closest_pairs": cls[:6],
                         }
                 if gerrs:
-                    errors.append(f"{label}: ifc 3D geometry tessellation failed on {len(gerrs)}/{min(len(body_prods), 40)} Body product(s): {'; '.join(gerrs[:4])}")
+                    errors.append(f"{label}: ifc 3D geometry tessellation failed on {len(gerrs)}/{max(checked_n, 1)} Body product(s): {'; '.join(gerrs[:4])}")
         except ImportError:
             pass
     except ImportError:
@@ -1861,6 +3182,7 @@ for raw in paths:
             item["errors"].append(f"exceeds 95 MiB ({sz} bytes)")
         else:
             ext = p.suffix.lower()
+            eff_tpls = list(raw_tpls) if raw_tpls else _discover_tpls(p)
             try:
                 if ext == ".zip":
                     with zipfile.ZipFile(p, "r") as zf:
@@ -1879,7 +3201,10 @@ for raw in paths:
                                 continue
                             mext = pathlib.Path(info.filename).suffix.lower()
                             if mext == ".xlsx":
-                                audit_xlsx_bytes(zf.read(info.filename), f"zip:{info.filename}", item["errors"])
+                                sub_d = {}
+                                audit_xlsx_bytes(zf.read(info.filename), f"zip:{info.filename}", item["errors"], item["warnings"], sub_d, src_path=None, member_name=info.filename, baselines=eff_tpls)
+                                if sub_d.get("sheets"):
+                                    item["details"].setdefault("zip_xlsx_sheets", {})[info.filename] = sub_d["sheets"][:20]
                             elif mext == ".docx":
                                 audit_docx_bytes(zf.read(info.filename), f"zip:{info.filename}", item["errors"])
                             elif mext == ".dxf":
@@ -1929,7 +3254,7 @@ for raw in paths:
                                 elif oname.endswith(".dxf"):
                                     audit_dxf_file(tout, f"generated:{oname}", item["errors"], item["details"])
                                 elif oname.endswith(".xlsx"):
-                                    audit_xlsx_bytes(tout.read_bytes(), f"generated:{oname}", item["errors"])
+                                    audit_xlsx_bytes(tout.read_bytes(), f"generated:{oname}", item["errors"], item["warnings"], item["details"], src_path=None, member_name=oname, baselines=eff_tpls)
                                 elif oname.endswith(".json"):
                                     json.loads(tout.read_text(encoding="utf-8"))
                 elif ext == ".json":
@@ -1941,7 +3266,7 @@ for raw in paths:
                 elif ext == ".csv":
                     audit_csv_bytes(p.read_bytes(), p.name, item["errors"])
                 elif ext == ".xlsx":
-                    audit_xlsx_bytes(p.read_bytes(), p.name, item["errors"])
+                    audit_xlsx_bytes(p.read_bytes(), p.name, item["errors"], item["warnings"], item["details"], src_path=raw, member_name=p.name, baselines=eff_tpls)
                 elif ext == ".docx":
                     audit_docx_bytes(p.read_bytes(), p.name, item["errors"])
                 elif ext == ".pdf":
@@ -1953,7 +3278,10 @@ for raw in paths:
     out.append(item)
 print(json.dumps({"passed": all(x["ok"] for x in out), "findings": out}))
 """.strip()
-    return f"PLE_AUDIT_PATHS={json.dumps(json.dumps(list(paths)))} python3 -c {json.dumps(py_code)}"
+    tpl_prefix = ""
+    if xlsx_templates:
+        tpl_prefix = f"PLE_XLSX_TEMPLATES={json.dumps(json.dumps(list(xlsx_templates)))} "
+    return f"{tpl_prefix}PLE_AUDIT_PATHS={json.dumps(json.dumps(list(paths)))} python3 -c {json.dumps(py_code)}"
 
 
 def build_container_mirror_sync_script(paths: tuple[str, ...] | list[str]) -> str:

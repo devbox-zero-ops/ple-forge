@@ -116,7 +116,7 @@ MANDATORY ENGINEERING PROTOCOL:
 3. HARD CONSTRAINTS BEFORE OPTIMIZATION (G = 1 GATE) & QUANTITATIVE SELF-VERIFICATION: Many tasks score `0.4*p + 0.6*G*O'` where breaking ANY single hard safety, code, clearance, or schema constraint sets G = 0 and forfeits 60% of the score. List every hard constraint first and verify ALL of them programmatically with Python (`scipy`, `numpy`, `ifcopenshell`, `ezdxf`, `shapely`, `pulp`, `ortools`, `z3`, `openpyxl`, `python-docx`, `pymupdf`) — NEVER rely on mental math, eyeballing drawings, or fabricated/uniform placeholder tables when physics or geometry inputs exist. After writing deliverables to disk, ALWAYS run a deterministic Python verification script that RELOADS the actual saved deliverable file(s) from disk and asserts every quantitative requirement (`>=`, `<=`, exact counts, areas, heights, clearances, capacities, equilibrium/cross-table agreement, unit conversions) with positive safety margin — NEVER leave any `>=` minimum or `<=` maximum on a razor edge where integer truncation or coordinate rounding drops a value below threshold, and NEVER hand-edit coordinates or tables without re-running the full post-export assertion suite.
 4. EARLY COMPLETE DRAFT & SCRIPT CONSOLIDATION: Consolidate parsing, programmatic constraint solving/layout optimization (solve coordinates/sizing mathematically in a Python loop or optimizer instead of burning turns on manual trial-and-error edits), post-export quantitative self-verification assertions, and deliverable export into ONE `/tmp/` solver script so a complete, valid first draft of every required deliverable is written on disk early (aim for Turn 3–5 and <= 40% of time budget), leaving clean runway for deterministic audit, independent verification, and repair. Do NOT burn turns on redundant package-import checks already shown in the Workspace Snapshot or multiple disconnected exploratory scripts before emitting a working draft.
 5. REAL BINARY FORMATS, IFC4 BIM, EXCEL CACHING & ISOLATED SCRIPT TESTING:
-   - CRITICAL EXCEL RULE: Graders read `.xlsx` via `openpyxl(..., data_only=True)`. NEVER leave uncached Excel formulas (they read as `None`!) or `TBD/TBA/TODO/XXX` placeholders — write explicit computed numeric values directly OR recalculate via `libreoffice --headless --convert-to xlsx` and verify with `data_only=True`.
+   - CRITICAL EXCEL RULE: Graders read `.xlsx` via `openpyxl(..., data_only=True)`. When a starter/template `.xlsx` exists in the workspace, ALWAYS load and populate it directly (preserving every original worksheet name and header schema, with no stray empty default `Sheet`) instead of creating a blank `openpyxl.Workbook()` from scratch. NEVER leave uncached Excel formulas (they read as `None`!) or `TBD/TBA/TODO/XXX` placeholders — write explicit computed numeric values directly OR recalculate via `libreoffice --headless --convert-to xlsx` and verify with `data_only=True`.
    - CRITICAL IFC4 BIM RULE: Whether writing raw STEP text or using `ifcopenshell`, ALWAYS emit valid 22-character IFC base64 `GlobalId`s (first char in `0-3`, alphabet `0-9A-Za-z_$` via `ifcopenshell.guid.new()` or standard 128-bit base64 — NEVER hex UUID substrings!), wrap placements in `IfcLocalPlacement` (or `$`, NEVER raw `IfcAxis2Placement3D`), pass `RelatedObjects` as a tuple `(#a,#b)`, keep STEP `#id`s unique, and verify positive extrusion depths, `ifcopenshell.validate(..., express_rules=False)`, and `ifcopenshell.geom.create_shape` tessellation when `ifcopenshell` is installed.
    - HEADLESS SCRIPT RULE: For any deliverable Python script (e.g., `output/solution.py`), verify it honors `sys.argv[1]` and has ZERO hidden relative-path reads from the workspace by copying it into `/tmp/ple_scratch_test/` and running it from that empty directory!
    - CONSTRAINT REGISTER PRECISION: Only list verified governing clauses from active documents; never spam irrelevant or superseded clauses (precision-gated registers can void the entire register!).
@@ -131,7 +131,7 @@ DO NOT create or modify any deliverable files or external MCP records.
 Inspect every deliverable file on disk using Python/bash (and `view_image` for drawings/PDFs) and check against the original task requirements:
 1. Exact deliverable path(s), archive members, and file readability (including `.xlsx` formula errors inside `.zip`).
 2. Document governance: did the engineer apply the latest governing revision / email addendum / MCP database state?
-3. Hard constraints (G = 1), boundary precision & numerical integrity: independently recompute governing numbers, units, safety factors, code clauses, and geometric quantities directly from the saved deliverable files (inspecting any Deterministic Audit geometry/sheet summary above AND verifying in Python). Explicitly catch razor-edge/rounding breaches (e.g., area, height, clearance, or capacity falling even 1 unit below a `>=` minimum or above a `<=` maximum), spatial overlaps/clashes, discrepancies between the engineer's summary and saved file contents, or suspiciously uniform/fabricated table entries.
+3. Hard constraints (G = 1), boundary precision & numerical integrity: independently recompute governing numbers, units, safety factors, code clauses, and geometric quantities directly from the saved deliverable files (inspecting any Deterministic Audit geometry/sheet summary and EVERY `WARN:` line above — including cross-category 2D overlaps, 3D hard clashes, blank/extra worksheets, or suspiciously uniform constant columns — AND verifying in Python). Explicitly catch razor-edge/rounding breaches (e.g., area, height, clearance, or capacity falling even 1 unit below a `>=` minimum or above a `<=` maximum), spatial overlaps/clashes, discrepancies between the engineer's summary and saved file contents, or suspiciously uniform/fabricated table entries.
 4. Completeness & register precision: verify all requested tables, narratives, schedules, compliance-register clauses (all governing constraints captured, zero wrong/superseded clauses), MCP work packages, and assumptions are present.
 Consolidate your read-only checks into 1–2 Python scripts (complete your audit within 2–6 turns) so ample time remains for targeted solver repair.
 If EVERY requirement and hard constraint holds cleanly, reply with the single word `PASS`.
@@ -942,7 +942,10 @@ def _fmt_size(n: int) -> str:
 
 
 async def discover_workspace(
-    session: taskbridge.Session, contract: verifier.DeliverableContract
+    session: taskbridge.Session,
+    contract: verifier.DeliverableContract,
+    *,
+    out_meta: dict[str, Any] | None = None,
 ) -> tuple[str, dict[str, tuple[int, int]]]:
     """Zero-token deterministic workspace probe executed before turn 1.
 
@@ -1023,6 +1026,8 @@ async def discover_workspace(
                     lines.append(f"  - `{disp}` | {dt} | From: {frm} | Subj: {subj}")
 
             xlsx_sheets = data.get("xlsx_sheets") or []
+            if out_meta is not None and xlsx_sheets:
+                out_meta["xlsx_templates"] = list(xlsx_sheets)
             if xlsx_sheets:
                 lines.append("### Spreadsheet Worksheet Index (`.xlsx`, zero-token pre-scan)")
                 for x in xlsx_sheets[:25]:
@@ -1082,6 +1087,7 @@ async def run_container_prefinish_audit(
     contract: verifier.DeliverableContract,
     *,
     initial_snapshot: dict[str, tuple[int, int]] | None = None,
+    xlsx_templates: list[dict[str, Any]] | None = None,
     mcp_calls_made: int = 0,
 ) -> tuple[bool, str]:
     """Runs zero-token deterministic deliverable integrity checks inside the container.
@@ -1123,7 +1129,9 @@ async def run_container_prefinish_audit(
     if not audit_paths:
         return True, "No explicit deliverable file issues detected (diff/MCP activity confirmed)."
 
-    cmd = verifier.build_container_audit_script(audit_paths)
+    cmd = verifier.build_container_audit_script(
+        audit_paths, xlsx_templates=xlsx_templates
+    )
     try:
         res = await session.exec(cmd, timeout_sec=60)
         if res.get("exit_code") != 0:
@@ -1153,6 +1161,10 @@ async def run_container_prefinish_audit(
             elif det.get("sheets"):
                 extra = f" | sheets={det['sheets'][:15]}"
             lines.append(f"  [{mark}] {f['path']} ({f.get('size', 0)} bytes){extra}")
+            zip_xlsx = det.get("zip_xlsx_sheets")
+            if isinstance(zip_xlsx, dict) and zip_xlsx:
+                zparts = [f"{k}={v[:12]}" for k, v in list(zip_xlsx.items())[:6]]
+                lines.append(f"       XLSX inside ZIP: {'; '.join(zparts)}")
             spatial = det.get("ifc_spatial")
             if isinstance(spatial, dict):
                 for sl in verifier.format_ifc_spatial_summary(spatial):
@@ -1638,6 +1650,7 @@ class PLEForgeHarness:
         *,
         contract: verifier.DeliverableContract | None = None,
         initial_snapshot: dict[str, tuple[int, int]] | None = None,
+        xlsx_templates: list[dict[str, Any]] | None = None,
         enable_prefinish: bool = False,
         record_final: bool = False,
         read_only: bool = False,
@@ -1771,6 +1784,7 @@ class PLEForgeHarness:
                         session,
                         contract,
                         initial_snapshot=initial_snapshot,
+                        xlsx_templates=xlsx_templates,
                         mcp_calls_made=self.mcp_calls_made,
                     )
                     await session.log(report)
@@ -1912,11 +1926,15 @@ class PLEForgeHarness:
         mcp = MCPHub()
         await mcp.connect(session)
 
+        workspace_meta: dict[str, Any] = {}
         if self.config.enable_workspace_probe:
-            probe_md, initial_snapshot = await discover_workspace(session, contract)
+            probe_md, initial_snapshot = await discover_workspace(
+                session, contract, out_meta=workspace_meta
+            )
         else:
             probe_md = f"workdir: `{session.workdir}`"
             initial_snapshot = None
+        xlsx_templates = workspace_meta.get("xlsx_templates") or None
 
         mcp_summary = mcp.summary_markdown()
         if mcp_summary:
@@ -1964,6 +1982,7 @@ class PLEForgeHarness:
             until_sec=verify_reserve if use_verify_handoff else eff_wrap_up,
             contract=contract,
             initial_snapshot=initial_snapshot,
+            xlsx_templates=xlsx_templates,
             enable_prefinish=self.config.enable_prefinish_gate,
             record_final=True,
             emit_wrap_up_summary=not use_verify_handoff,
@@ -1978,6 +1997,7 @@ class PLEForgeHarness:
                 session,
                 contract,
                 initial_snapshot=initial_snapshot,
+                xlsx_templates=xlsx_templates,
                 mcp_calls_made=self.mcp_calls_made,
             )
             if not audit_ok:
@@ -2048,6 +2068,7 @@ class PLEForgeHarness:
                         until_sec=eff_wrap_up,
                         contract=contract,
                         initial_snapshot=initial_snapshot,
+                        xlsx_templates=xlsx_templates,
                         enable_prefinish=self.config.enable_prefinish_gate,
                         record_final=True,
                         emit_wrap_up_summary=True,
@@ -2094,7 +2115,7 @@ class PLEForgeHarness:
             else ""
         )
         await session.log(
-            f"PLE-Forge v2.12 finished: calls={self.total_calls} "
+            f"PLE-Forge v2.13 finished: calls={self.total_calls} "
             f"cache_hit={cache_pct:.1f}% est_cost_usd=${self.total_cost_usd:.4f}{models_clause}"
         )
         return summary or session.final_message
