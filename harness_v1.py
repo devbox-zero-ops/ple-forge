@@ -27,6 +27,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import dataclasses
+import inspect
 import json
 import os
 import posixpath
@@ -77,6 +78,15 @@ CONTEXT_FULL_RE = re.compile(
 )
 TPM_LIMIT_RE = re.compile(
     r"input_token_count|tokens?\s+per\s+minute|\btpm\b",
+    re.I,
+)
+RPD_QUOTA_RE = re.compile(
+    r"requests?\s+per\s+day|PerDay|daily\s+(?:request\s+)?(?:quota|limit)"
+    r"|GenerateRequestsPerDay|limit:\s*0\b",
+    re.I,
+)
+THOUGHT_SIG_ERROR_RE = re.compile(
+    r"thought_signature|extra_content|invalid[^.\n]{0,40}signature",
     re.I,
 )
 
@@ -145,6 +155,7 @@ class HarnessConfig:
     stream: bool = True
     request_timeout_sec: float = 1740.0  # safely below 1800s egress idle timeout
     stream_read_timeout_sec: float = 240.0  # per-chunk SSE idle timeout to catch half-open TCP stalls
+    fallback_models: tuple[str, ...] = ()
 
     @classmethod
     def from_env(cls) -> "HarnessConfig":
@@ -158,6 +169,12 @@ class HarnessConfig:
         # Guard: Gemini 4 refuses/under-reasons on "max" via OpenAI chat route
         if "gemini" in model.lower() and effort.lower() in ("max", "xhigh"):
             effort = "high"
+        raw_fb = os.environ.get("FALLBACK_MODELS", "")
+        fallbacks: list[str] = []
+        for item in raw_fb.split(","):
+            cand = item.strip()
+            if cand and cand != model and cand not in fallbacks:
+                fallbacks.append(cand)
         return cls(
             model_name=model,
             model_base_url=(
@@ -184,6 +201,7 @@ class HarnessConfig:
             stream_read_timeout_sec=float(
                 os.environ.get("STREAM_READ_TIMEOUT_SEC", "240")
             ),
+            fallback_models=tuple(fallbacks),
         )
 
 
@@ -312,11 +330,48 @@ def mark_claude_cache(
     return out
 
 
+def _is_daily_quota_error(message: str) -> bool:
+    """Returns True when an HTTP 429 body indicates daily/hard quota exhaustion (RPD / limit: 0)."""
+    return bool(RPD_QUOTA_RE.search(message or ""))
+
+
+def _sanitize_cross_model_messages(messages: list[dict[str, Any]]) -> int:
+    """Strips provider/model-bound thought signatures (`extra_content`, `reasoning_content`)
+    from historical assistant turns when switching models mid-session or recovering from
+    signature-mismatch HTTP 400s. Preserves all text, tool call IDs, names, and arguments.
+    """
+    cleaned = 0
+    for msg in messages:
+        if msg.get("role") != "assistant":
+            continue
+        for key in list(msg.keys()):
+            if key not in ("role", "content", "tool_calls"):
+                msg.pop(key, None)
+                cleaned += 1
+        tcs = msg.get("tool_calls")
+        if isinstance(tcs, list):
+            for tc in tcs:
+                if not isinstance(tc, dict):
+                    continue
+                for k in list(tc.keys()):
+                    if k not in _CALL_FIELDS:
+                        tc.pop(k, None)
+                        cleaned += 1
+                fn = tc.get("function")
+                if isinstance(fn, dict):
+                    for k in list(fn.keys()):
+                        if k not in _FUNC_FIELDS:
+                            fn.pop(k, None)
+                            cleaned += 1
+    return cleaned
+
+
 def build_chat_payload(
     config: HarnessConfig,
     messages: list[dict[str, Any]],
     tools: list[dict[str, Any]],
     tool_choice: str = "auto",
+    model_name: str | None = None,
 ) -> dict[str, Any]:
     """Constructs a model-safe OpenAI Chat Completions payload.
 
@@ -325,9 +380,11 @@ def build_chat_payload(
     `tool_choice`) or Gemini 4 (`thinkingBudget`, `reasoning_effort: max`),
     and never attaches provider-hosted web/code tools.
     """
+    eff_model = model_name or config.model_name
+    low_model = eff_model.lower()
     payload: dict[str, Any] = {
-        "model": config.model_name,
-        "messages": mark_claude_cache(messages, config.model_name),
+        "model": eff_model,
+        "messages": mark_claude_cache(messages, eff_model),
         "max_completion_tokens": config.max_output_tokens,
         "stream": config.stream,
     }
@@ -338,9 +395,12 @@ def build_chat_payload(
         # Claude Opus 5.5 allows only "auto" or "none".
         payload["tool_choice"] = "none" if tool_choice == "none" else "auto"
     if config.reasoning_effort and not any(
-        k in config.model_name.lower() for k in ("llama", "gemma")
+        k in low_model for k in ("llama", "gemma")
     ):
-        payload["reasoning_effort"] = config.reasoning_effort
+        eff = config.reasoning_effort
+        if "gemini" in low_model and eff.lower() in ("max", "xhigh"):
+            eff = "high"
+        payload["reasoning_effort"] = eff
     return payload
 
 
@@ -473,6 +533,7 @@ class OpenAICompatClient:
         messages: list[dict[str, Any]],
         tools: list[dict[str, Any]],
         tool_choice: str = "auto",
+        model_name: str | None = None,
     ) -> ModelReply:
         url = f"{self.config.model_base_url}/chat/completions"
         headers = {
@@ -480,7 +541,11 @@ class OpenAICompatClient:
             "Content-Type": "application/json",
         }
         payload = build_chat_payload(
-            self.config, messages, tools, tool_choice=tool_choice
+            self.config,
+            messages,
+            tools,
+            tool_choice=tool_choice,
+            model_name=model_name,
         )
         try:
             if self.config.stream:
@@ -1302,6 +1367,46 @@ class PLEForgeHarness:
         self.total_cache_read_tokens = 0
         self.mcp_calls_made = 0
         self._last_compact_call = -COMPACT_COOLDOWN_TURNS
+        chain: list[str] = [config.model_name]
+        for fb in config.fallback_models:
+            if fb and fb not in chain:
+                chain.append(fb)
+        self._model_chain: list[str] = chain
+        self._model_idx: int = 0
+        self.active_model_name: str = chain[0]
+        self._rpd_exhausted_models: set[str] = set()
+        self.models_used: list[str] = []
+        try:
+            sig = inspect.signature(self.llm.chat)
+            self._llm_accepts_model = "model_name" in sig.parameters or any(
+                p.kind == inspect.Parameter.VAR_KEYWORD
+                for p in sig.parameters.values()
+            )
+        except (TypeError, ValueError):
+            self._llm_accepts_model = False
+
+    def _switch_fallback_model(
+        self,
+        messages: list[dict[str, Any]],
+        *,
+        mark_exhausted: bool = False,
+    ) -> tuple[str, str] | None:
+        """Advances to the next non-exhausted model in `self._model_chain`, sanitizing cross-model extras."""
+        prev = self.active_model_name
+        if mark_exhausted:
+            self._rpd_exhausted_models.add(prev)
+        n = len(self._model_chain)
+        if n <= 1:
+            return None
+        for offset in range(1, n):
+            idx = (self._model_idx + offset) % n
+            cand = self._model_chain[idx]
+            if cand != prev and cand not in self._rpd_exhausted_models:
+                self._model_idx = idx
+                self.active_model_name = cand
+                _sanitize_cross_model_messages(messages)
+                return prev, cand
+        return None
 
     async def aclose(self) -> None:
         if self._owns_client and hasattr(self.llm, "aclose"):
@@ -1317,7 +1422,10 @@ class PLEForgeHarness:
     ) -> ModelReply:
         rate_idx = 0
         transient_idx = 0
+        rpd_single_retries = 0
+        sig_sanitized = False
         attempts = 0
+        max_total_attempts = min(24, MAX_API_RETRIES * max(1, len(self._model_chain)))
         while True:
             left = session.time_left()
             call_timeout: float | None = None
@@ -1325,9 +1433,16 @@ class PLEForgeHarness:
                 budget = max(5.0, left - until_sec) if tool_choice != "none" else max(5.0, min(WRAP_UP_SEC, left))
                 call_timeout = budget
             try:
-                chat_task = asyncio.create_task(
-                    self.llm.chat(messages, tools, tool_choice=tool_choice)
-                )
+                if self._llm_accepts_model:
+                    coro = self.llm.chat(
+                        messages,
+                        tools,
+                        tool_choice=tool_choice,
+                        model_name=self.active_model_name,
+                    )
+                else:
+                    coro = self.llm.chat(messages, tools, tool_choice=tool_choice)
+                chat_task = asyncio.create_task(coro)
                 cancel_task = asyncio.create_task(session.cancelled.wait())
                 try:
                     done_set, pending = await asyncio.wait(
@@ -1348,10 +1463,33 @@ class PLEForgeHarness:
                     if not chat_task.done():
                         chat_task.cancel()
             except ModelAPIError as exc:
-                if exc.status_code == 400 and CONTEXT_FULL_RE.search(str(exc)):
+                err_text = str(exc)
+                if exc.status_code == 400 and CONTEXT_FULL_RE.search(err_text):
                     n = compact_old_tool_results(messages, keep_last=0)
                     if n > 0:
                         await session.log(f"context overflow recovered: compacted {n} tool outputs")
+                        continue
+                    raise
+                if (
+                    exc.status_code == 400
+                    and not sig_sanitized
+                    and THOUGHT_SIG_ERROR_RE.search(err_text)
+                ):
+                    sig_sanitized = True
+                    n_sig = _sanitize_cross_model_messages(messages)
+                    if n_sig > 0:
+                        await session.log(
+                            f"thought-signature 400 recovered: stripped {n_sig} cross-model field(s)"
+                        )
+                        continue
+                    raise
+                if exc.status_code == 404 and len(self._model_chain) > 1:
+                    switched = self._switch_fallback_model(messages, mark_exhausted=True)
+                    if switched is not None:
+                        old_m, new_m = switched
+                        rate_idx = 0
+                        transient_idx = 0
+                        await session.log(f"model fallback (HTTP 404): {old_m} -> {new_m}")
                         continue
                     raise
                 retryable = (
@@ -1360,21 +1498,54 @@ class PLEForgeHarness:
                     or exc.status_code >= 500
                 )
                 attempts += 1
-                if not retryable or attempts > MAX_API_RETRIES:
+                if not retryable or attempts > max_total_attempts:
                     raise
                 if exc.status_code == 429:
-                    if TPM_LIMIT_RE.search(str(exc)) and self.config.compact_at_tokens <= 32_000:
-                        est_toks = sum(len(str(m.get("content") or "")) for m in messages) // 3
-                        if est_toks >= self.config.compact_at_tokens:
-                            n_tpm = compact_old_tool_results(messages)
-                            if n_tpm > 0:
-                                await session.log(f"tpm-429 recovery: compacted {n_tpm} older tool output(s)")
+                    if _is_daily_quota_error(err_text):
+                        switched = self._switch_fallback_model(messages, mark_exhausted=True)
+                        if switched is not None:
+                            old_m, new_m = switched
+                            rate_idx = 0
+                            transient_idx = 0
+                            rpd_single_retries = 0
+                            await session.log(f"model fallback (RPD quota): {old_m} -> {new_m}")
+                            continue
+                        # No fallback model remaining: avoid burning 8x65s on a hard daily cap
+                        max_rpd_retries = 1 if len(self._model_chain) > 1 else 2
+                        if rpd_single_retries >= max_rpd_retries:
+                            raise
+                        rpd_single_retries += 1
+                    else:
+                        if TPM_LIMIT_RE.search(err_text) and self.config.compact_at_tokens <= 32_000:
+                            est_toks = sum(len(str(m.get("content") or "")) for m in messages) // 3
+                            if est_toks >= self.config.compact_at_tokens:
+                                n_tpm = compact_old_tool_results(messages)
+                                if n_tpm > 0:
+                                    await session.log(f"tpm-429 recovery: compacted {n_tpm} older tool output(s)")
+                        if rate_idx >= 2 and len(self._model_chain) > 1:
+                            switched = self._switch_fallback_model(messages, mark_exhausted=False)
+                            if switched is not None:
+                                old_m, new_m = switched
+                                rate_idx = 0
+                                transient_idx = 0
+                                await session.log(f"model fallback (persistent 429): {old_m} -> {new_m}")
+                                continue
                     if exc.retry_after_sec is not None:
                         wait = max(1.0, min(exc.retry_after_sec + 1.0, 65.0))
                     else:
                         wait = float(RETRY_WAITS[min(rate_idx, len(RETRY_WAITS) - 1)])
                     rate_idx += 1
                 else:
+                    if transient_idx >= 3 and len(self._model_chain) > 1:
+                        switched = self._switch_fallback_model(messages, mark_exhausted=False)
+                        if switched is not None:
+                            old_m, new_m = switched
+                            rate_idx = 0
+                            transient_idx = 0
+                            await session.log(
+                                f"model fallback (persistent {exc.status_code or 'transport'}): {old_m} -> {new_m}"
+                            )
+                            continue
                     wait = float(TRANSIENT_RETRY_WAITS[min(transient_idx, len(TRANSIENT_RETRY_WAITS) - 1)])
                     transient_idx += 1
                 rem_after = session.time_left()
@@ -1388,18 +1559,20 @@ class PLEForgeHarness:
                 continue
 
             self.total_calls += 1
+            if not self.models_used or self.models_used[-1] != self.active_model_name:
+                self.models_used.append(self.active_model_name)
             if reply.input_tokens or reply.output_tokens:
                 self.total_input_tokens += reply.input_tokens
                 self.total_cache_read_tokens += reply.cache_read_tokens
                 call_cost = verifier.estimate_cost_usd(
-                    self.config.model_name,
+                    self.active_model_name,
                     reply.input_tokens,
                     reply.output_tokens,
                     reply.cache_read_tokens,
                 )
                 self.total_cost_usd = round(self.total_cost_usd + call_cost, 6)
                 await session.usage(
-                    self.config.model_name,
+                    self.active_model_name,
                     input_tokens=reply.input_tokens,
                     output_tokens=reply.output_tokens,
                     cache_read_tokens=reply.cache_read_tokens,
@@ -1438,6 +1611,9 @@ class PLEForgeHarness:
         total_budget = session.time_left()
         sem = asyncio.Semaphore(MAX_CONCURRENT_TOOLS)
         consecutive_tool_failures = 0
+        seen_readonly_calls: dict[tuple[str, str], int] = {}
+        last_bash_sig: str | None = None
+        same_bash_streak = 0
         cut_head = ""
 
         for _ in range(max_turns):
@@ -1578,16 +1754,18 @@ class PLEForgeHarness:
             cut_head = ""
             messages.append(msg)
 
-            async def _run_one(tc: dict[str, Any]) -> tuple[str, str, dict[str, Any] | None]:
+            async def _run_one(tc: dict[str, Any]) -> tuple[str, str, str, str, dict[str, Any] | None]:
                 fn = tc["function"]
                 tname = str(fn.get("name") or "")
-                await session.log(f"tool {tname} {str(fn.get('arguments', ''))[:160]}")
+                raw_args = str(fn.get("arguments") or "")
+                await session.log(f"tool {tname} {raw_args[:160]}")
                 async with sem:
                     res_str, img_att = await execute_tool(session, mcp, fn, read_only=read_only)
                 if tname in ("mcp_call",) or tname in mcp.direct_map:
                     if not res_str.startswith("error:"):
                         self.mcp_calls_made += 1
-                return tc["id"], res_str, img_att
+                canon_args = str(fn.get("arguments") or raw_args)
+                return tc["id"], tname, canon_args, res_str, img_att
 
             if len(tool_calls) > 1 and all(
                 _is_parallel_safe_tool(str((tc.get("function") or {}).get("name") or ""), mcp)
@@ -1599,7 +1777,8 @@ class PLEForgeHarness:
 
             attached_images: list[dict[str, Any]] = []
             batch_all_failed = True
-            for tc_id, result_str, img_att in batch_results:
+            duplicate_call_triggered = False
+            for tc_id, tname, canon_args, result_str, img_att in batch_results:
                 is_err = (
                     result_str.startswith("error:")
                     or (
@@ -1612,6 +1791,28 @@ class PLEForgeHarness:
                 )
                 if not is_err:
                     batch_all_failed = False
+                # Track duplicate read-only / consecutive identical bash calls without intervening file edits
+                if tname in ("write_file", "edit_file") or (
+                    (tname == "mcp_call" or tname in mcp.direct_map)
+                    and MUTATING_MCP_RE.search(tname + " " + canon_args[:120])
+                ):
+                    seen_readonly_calls.clear()
+                    last_bash_sig = None
+                    same_bash_streak = 0
+                elif tname == "bash":
+                    seen_readonly_calls.clear()
+                    if canon_args == last_bash_sig:
+                        same_bash_streak += 1
+                        if same_bash_streak >= 2:
+                            duplicate_call_triggered = True
+                    else:
+                        last_bash_sig = canon_args
+                        same_bash_streak = 1
+                elif tname in ("read_file", "view_image", "mcp_find"):
+                    sig = (tname, canon_args)
+                    seen_readonly_calls[sig] = seen_readonly_calls.get(sig, 0) + 1
+                    if seen_readonly_calls[sig] >= 2:
+                        duplicate_call_triggered = True
                 messages.append(
                     {
                         "role": "tool",
@@ -1632,6 +1833,11 @@ class PLEForgeHarness:
                     f"\n[LOOP-BREAKER WARNING: {consecutive_tool_failures} consecutive failing tool turns. "
                     "Stop retrying the same inline command! Read the exact error message, inspect pwd/files, "
                     "or write a clean .py script via write_file instead of inline shell quoting.]"
+                )
+            elif duplicate_call_triggered and messages[-1]["role"] == "tool":
+                messages[-1]["content"] += (
+                    "\n[DUPLICATE-CALL WARNING: You already ran this exact tool call with no file edits in between. "
+                    "Do NOT repeat exploratory reads/listings; use the prior output and proceed directly to writing/executing your solver script.]"
                 )
 
             if left is not None and messages[-1]["role"] == "tool":
@@ -1755,16 +1961,22 @@ class PLEForgeHarness:
                         ),
                     },
                 ]
-                verdict = await self._run_loop(
-                    session,
-                    mcp,
-                    v_msgs,
-                    verifier_tools,
-                    until_sec=eff_wrap_up + min(60.0, eff_min_verify * 0.5),
-                    record_final=False,
-                    read_only=True,
-                    max_turns=30,
-                )
+                try:
+                    verdict = await self._run_loop(
+                        session,
+                        mcp,
+                        v_msgs,
+                        verifier_tools,
+                        until_sec=eff_wrap_up + min(60.0, eff_min_verify * 0.5),
+                        record_final=False,
+                        read_only=True,
+                        max_turns=30,
+                    )
+                except ModelAPIError as exc:
+                    await session.log(
+                        f"verifier round {rnd + 1} stopped on model error ({exc}); keeping Stage 2 deliverables"
+                    )
+                    break
                 await session.log(f"verifier round {rnd + 1}: {verdict[:400]}")
                 if verdict.strip("*_. \r\n\t").upper() in ("", "PASS"):
                     break
@@ -1782,21 +1994,27 @@ class PLEForgeHarness:
                     ),
                 }
             )
-            summary = (
-                await self._run_loop(
-                    session,
-                    mcp,
-                    work_msgs,
-                    solver_tools,
-                    until_sec=eff_wrap_up,
-                    contract=contract,
-                    initial_snapshot=initial_snapshot,
-                    enable_prefinish=self.config.enable_prefinish_gate,
-                    record_final=True,
-                    emit_wrap_up_summary=True,
+            try:
+                summary = (
+                    await self._run_loop(
+                        session,
+                        mcp,
+                        work_msgs,
+                        solver_tools,
+                        until_sec=eff_wrap_up,
+                        contract=contract,
+                        initial_snapshot=initial_snapshot,
+                        enable_prefinish=self.config.enable_prefinish_gate,
+                        record_final=True,
+                        emit_wrap_up_summary=True,
+                    )
+                    or summary
                 )
-                or summary
-            )
+            except ModelAPIError as exc:
+                await session.log(
+                    f"verifier round {rnd + 1} repair stopped on model error ({exc}); preserving prior deliverables"
+                )
+                break
 
         # Final zero-token safety net: ensure any exact double-prefix mirror is synced to canonical path
         if contract.required_files:
@@ -1807,25 +2025,33 @@ class PLEForgeHarness:
         if not (summary or session.final_message):
             rem_end = session.time_left()
             if rem_end is None or rem_end > 8.0:
-                summary = await self._run_loop(
-                    session,
-                    mcp,
-                    work_msgs,
-                    solver_tools,
-                    until_sec=max(rem_end or 0.0, 999_999.0),
-                    contract=None,
-                    enable_prefinish=False,
-                    record_final=True,
-                    emit_wrap_up_summary=True,
-                    max_turns=1,
-                )
+                try:
+                    summary = await self._run_loop(
+                        session,
+                        mcp,
+                        work_msgs,
+                        solver_tools,
+                        until_sec=max(rem_end or 0.0, 999_999.0),
+                        contract=None,
+                        enable_prefinish=False,
+                        record_final=True,
+                        emit_wrap_up_summary=True,
+                        max_turns=1,
+                    )
+                except ModelAPIError as exc:
+                    await session.log(f"final wrap-up skipped on model error ({exc})")
 
         cache_pct = (
             100.0 * self.total_cache_read_tokens / max(self.total_input_tokens, 1)
         )
+        models_clause = (
+            f" models={'->'.join(self.models_used)}"
+            if len(self.models_used) > 1
+            else ""
+        )
         await session.log(
-            f"PLE-Forge v2.9 finished: calls={self.total_calls} "
-            f"cache_hit={cache_pct:.1f}% est_cost_usd=${self.total_cost_usd:.4f}"
+            f"PLE-Forge v2.10 finished: calls={self.total_calls} "
+            f"cache_hit={cache_pct:.1f}% est_cost_usd=${self.total_cost_usd:.4f}{models_clause}"
         )
         return summary or session.final_message
 

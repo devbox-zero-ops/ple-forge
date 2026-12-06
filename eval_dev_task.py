@@ -79,6 +79,7 @@ async def run_dev_task(
     stream_read_timeout_sec: float = 120.0,
     max_output_tokens: int = 16384,
     stream: bool = True,
+    fallback_models: tuple[str, ...] = (),
 ) -> dict[str, Any]:
     instr_path = task_dir / "instruction.md"
     if not instr_path.is_file():
@@ -137,6 +138,7 @@ async def run_dev_task(
             stream=stream,
             stream_read_timeout_sec=stream_read_timeout_sec,
             request_timeout_sec=240.0 if not stream else 1740.0,
+            fallback_models=fallback_models,
         )
 
         sim = await local_runner.run_local_protocol_session(
@@ -255,9 +257,11 @@ def main() -> None:
     ap.add_argument("--compact-at-tokens", type=int, default=160_000)
     ap.add_argument("--stream-read-timeout", type=float, default=120.0)
     ap.add_argument("--max-output-tokens", type=int, default=16384)
+    ap.add_argument("--fallback-models", default="")
     ap.add_argument("--no-stream", action="store_true")
     ap.add_argument("--out-dir", type=pathlib.Path, default=None)
     args = ap.parse_args()
+    fb_models = tuple(m.strip() for m in str(args.fallback_models or "").split(",") if m.strip())
     rep = asyncio.run(
         run_dev_task(
             args.task_dir,
@@ -271,6 +275,7 @@ def main() -> None:
             stream_read_timeout_sec=args.stream_read_timeout,
             max_output_tokens=args.max_output_tokens,
             stream=not args.no_stream,
+            fallback_models=fb_models,
         )
     )
     print(json.dumps(rep, ensure_ascii=False, indent=2))

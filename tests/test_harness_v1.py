@@ -2699,6 +2699,418 @@ def test_v29_dependency_safe_mutating_batch_runs_sequentially(tmp_path: pathlib.
     assert "SEQUENTIAL_OK" in tool_msgs[1], tool_msgs
 
 
+# ---------------------------------------------------------------------------
+# v2.10 Regression Tests: Quota Fallback Chain, Cross-Model Hygiene,
+# Duplicate-Call Guard, and Stage-4 Error Preservation
+# ---------------------------------------------------------------------------
+
+
+def test_v210_rpd_quota_fallback_chain_and_cross_model_sanitization(
+    tmp_path: pathlib.Path, monkeypatch: Any
+) -> None:
+    """Regression test (v2.10): daily RPD 429 switches immediately to fallback model, strips cross-model extra_content, and logs accurate per-model usage."""
+    monkeypatch.setenv("MODEL_NAME", "gemini-4-hydrogen")
+    monkeypatch.setenv("FALLBACK_MODELS", "gemini-4-hydrogen, gemini-4-neon , gemma-4-26b-a4b-it")
+    env_cfg = harness_v1.HarnessConfig.from_env()
+    assert env_cfg.fallback_models == ("gemini-4-neon", "gemma-4-26b-a4b-it")
+
+    # Verify build_chat_payload adapts reasoning_effort dynamically per active fallback model
+    p_neon = harness_v1.build_chat_payload(
+        env_cfg, [{"role": "user", "content": "hi"}], [], model_name="gemini-4-neon"
+    )
+    assert p_neon["model"] == "gemini-4-neon"
+    assert p_neon["reasoning_effort"] == "high"
+    p_gemma = harness_v1.build_chat_payload(
+        env_cfg, [{"role": "user", "content": "hi"}], [], model_name="gemma-4-26b-a4b-it"
+    )
+    assert p_gemma["model"] == "gemma-4-26b-a4b-it"
+    assert "reasoning_effort" not in p_gemma
+
+    (tmp_path / "note.txt").write_text("design-load=180kN", encoding="utf-8")
+
+    class FallbackLLM:
+        def __init__(self) -> None:
+            self.calls: list[tuple[str, list[dict[str, Any]]]] = []
+            self.step = 0
+
+        async def chat(
+            self,
+            messages: list[dict[str, Any]],
+            tools: list[dict[str, Any]],
+            tool_choice: str = "auto",
+            model_name: str | None = None,
+        ) -> harness_v1.ModelReply:
+            self.step += 1
+            m_id = model_name or "unknown"
+            self.calls.append((m_id, json.loads(json.dumps(messages))))
+            if self.step == 1:
+                assert m_id == "gemini-4-hydrogen"
+                return harness_v1.ModelReply(
+                    message={
+                        "role": "assistant",
+                        "content": None,
+                        "extra_content": {"google": {"thought_signature": "sig-h2-only"}},
+                        "tool_calls": [
+                            {
+                                "id": "tc_r1",
+                                "type": "function",
+                                "extra_content": {"google": {"thought_signature": "sig-tc-h2"}},
+                                "function": {"name": "read_file", "arguments": '{"path":"/app/note.txt"}'},
+                            }
+                        ],
+                    },
+                    finish_reason="tool_calls",
+                    input_tokens=500,
+                    output_tokens=30,
+                )
+            if self.step == 2:
+                assert m_id == "gemini-4-hydrogen"
+                raise harness_v1.ModelAPIError(
+                    "HTTP 429: Quota exceeded for metric: generativelanguage.googleapis.com/generate_content_free_tier_requests, "
+                    "limit: 20, model: gemini-4-hydrogen, description: Generate content requests per day limit exceeded on Free Tier.",
+                    status_code=429,
+                    retry_after_sec=60.0,
+                )
+            if self.step == 3:
+                assert m_id == "gemini-4-neon"
+                # Simulated 404 unavailable on neon -> must jump straight to third model
+                raise harness_v1.ModelAPIError("HTTP 404: model not found", status_code=404)
+            assert m_id == "gemini-3.8-flash"
+            return harness_v1.ModelReply(
+                message={"role": "assistant", "content": "Verified design-load=180kN cleanly."},
+                finish_reason="stop",
+                input_tokens=700,
+                output_tokens=20,
+            )
+
+    llm = FallbackLLM()
+    sim = asyncio.run(
+        local_runner.run_local_protocol_session(
+            instruction="Read /app/note.txt and summarize.",
+            sandbox_dir=tmp_path,
+            llm_client=llm,
+            config=harness_v1.HarnessConfig(
+                model_name="gemini-4-hydrogen",
+                fallback_models=("gemini-4-neon", "gemini-3.8-flash"),
+                enable_workspace_probe=False,
+                enable_prefinish_gate=False,
+                max_verify_rounds=0,
+            ),
+        )
+    )
+    assert sim.error_message is None
+    assert "180kN" in (sim.done_message or "")
+    assert [m for m, _ in llm.calls] == [
+        "gemini-4-hydrogen",
+        "gemini-4-hydrogen",
+        "gemini-4-neon",
+        "gemini-3.8-flash",
+    ]
+    # Verify cross-model sanitization stripped extra_content before sending to neon & flash
+    asst_on_neon = [m for m in llm.calls[2][1] if m.get("role") == "assistant"][0]
+    assert "extra_content" not in asst_on_neon
+    assert "extra_content" not in asst_on_neon["tool_calls"][0]
+    # Verify usage frames accurately report the active model per call
+    assert [u["model"] for u in sim.usage_events] == ["gemini-4-hydrogen", "gemini-3.8-flash"]
+    assert any("model fallback (RPD quota): gemini-4-hydrogen -> gemini-4-neon" in lg for lg in sim.logs)
+    assert any("model fallback (HTTP 404): gemini-4-neon -> gemini-3.8-flash" in lg for lg in sim.logs)
+
+
+def test_v210_thought_signature_400_recovery(tmp_path: pathlib.Path) -> None:
+    """Regression test (v2.10): recovers from HTTP 400 thought_signature rejection by stripping extra_content once."""
+    (tmp_path / "x.txt").write_text("ok", encoding="utf-8")
+
+    class Sig400LLM:
+        def __init__(self) -> None:
+            self.n = 0
+
+        async def chat(
+            self,
+            messages: list[dict[str, Any]],
+            tools: list[dict[str, Any]],
+            tool_choice: str = "auto",
+            model_name: str | None = None,
+        ) -> harness_v1.ModelReply:
+            self.n += 1
+            if self.n == 1:
+                return harness_v1.ModelReply(
+                    message={
+                        "role": "assistant",
+                        "content": None,
+                        "extra_content": {"google": {"thought_signature": "stale-sig"}},
+                        "tool_calls": [
+                            {
+                                "id": "tc_1",
+                                "type": "function",
+                                "function": {"name": "read_file", "arguments": '{"path":"/app/x.txt"}'},
+                            }
+                        ],
+                    },
+                    finish_reason="tool_calls",
+                    input_tokens=200,
+                    output_tokens=20,
+                )
+            if self.n == 2:
+                assert any("extra_content" in m for m in messages if m.get("role") == "assistant")
+                raise harness_v1.ModelAPIError(
+                    "HTTP 400: Invalid thought_signature in assistant message", status_code=400
+                )
+            assert not any("extra_content" in m for m in messages if m.get("role") == "assistant")
+            return harness_v1.ModelReply(
+                message={"role": "assistant", "content": "Recovered after signature strip."},
+                finish_reason="stop",
+                input_tokens=250,
+                output_tokens=15,
+            )
+
+    llm = Sig400LLM()
+    sim = asyncio.run(
+        local_runner.run_local_protocol_session(
+            instruction="Read /app/x.txt.",
+            sandbox_dir=tmp_path,
+            llm_client=llm,
+            config=harness_v1.HarnessConfig(
+                model_name="gemini-4-neon",
+                enable_workspace_probe=False,
+                enable_prefinish_gate=False,
+                max_verify_rounds=0,
+            ),
+        )
+    )
+    assert sim.error_message is None
+    assert llm.n == 3
+    assert any("thought-signature 400 recovered" in lg for lg in sim.logs)
+
+
+def test_v210_duplicate_call_loop_guard_resets_after_edit(tmp_path: pathlib.Path) -> None:
+    """Regression test (v2.10): flags duplicate unchanged read_file / consecutive identical bash calls, and resets cleanly after write_file."""
+    (tmp_path / "spec.txt").write_text("rev1", encoding="utf-8")
+    llm = ScriptedLLM(
+        [
+            # Turn 1: read_file spec.txt
+            harness_v1.ModelReply(
+                message={
+                    "role": "assistant",
+                    "content": None,
+                    "tool_calls": [{"id": "t1", "type": "function", "function": {"name": "read_file", "arguments": '{"path":"/app/spec.txt"}'}}],
+                },
+                finish_reason="tool_calls",
+                input_tokens=100,
+                output_tokens=10,
+            ),
+            # Turn 2: duplicate read_file spec.txt -> MUST inject DUPLICATE-CALL WARNING
+            harness_v1.ModelReply(
+                message={
+                    "role": "assistant",
+                    "content": None,
+                    "tool_calls": [{"id": "t2", "type": "function", "function": {"name": "read_file", "arguments": '{"path":"/app/spec.txt"}'}}],
+                },
+                finish_reason="tool_calls",
+                input_tokens=120,
+                output_tokens=10,
+            ),
+            # Turn 3: write_file spec.txt -> MUST reset duplicate tracker
+            harness_v1.ModelReply(
+                message={
+                    "role": "assistant",
+                    "content": None,
+                    "tool_calls": [{"id": "t3", "type": "function", "function": {"name": "write_file", "arguments": '{"path":"/app/spec.txt","content":"rev2"}'}}],
+                },
+                finish_reason="tool_calls",
+                input_tokens=140,
+                output_tokens=10,
+            ),
+            # Turn 4: read_file spec.txt after edit -> MUST NOT warn
+            harness_v1.ModelReply(
+                message={
+                    "role": "assistant",
+                    "content": None,
+                    "tool_calls": [{"id": "t4", "type": "function", "function": {"name": "read_file", "arguments": '{"path":"/app/spec.txt"}'}}],
+                },
+                finish_reason="tool_calls",
+                input_tokens=160,
+                output_tokens=10,
+            ),
+            # Turn 5: bash echo same
+            harness_v1.ModelReply(
+                message={
+                    "role": "assistant",
+                    "content": None,
+                    "tool_calls": [{"id": "t5", "type": "function", "function": {"name": "bash", "arguments": '{"command":"echo same"}'}}],
+                },
+                finish_reason="tool_calls",
+                input_tokens=170,
+                output_tokens=10,
+            ),
+            # Turn 6: identical consecutive bash -> MUST inject DUPLICATE-CALL WARNING
+            harness_v1.ModelReply(
+                message={
+                    "role": "assistant",
+                    "content": None,
+                    "tool_calls": [{"id": "t6", "type": "function", "function": {"name": "bash", "arguments": '{"command":"echo same"}'}}],
+                },
+                finish_reason="tool_calls",
+                input_tokens=180,
+                output_tokens=10,
+            ),
+            # Turn 7: finish
+            harness_v1.ModelReply(
+                message={"role": "assistant", "content": "Finished cleanly."},
+                finish_reason="stop",
+                input_tokens=200,
+                output_tokens=10,
+            ),
+        ]
+    )
+    sim = asyncio.run(
+        local_runner.run_local_protocol_session(
+            instruction="Inspect and update /app/spec.txt.",
+            sandbox_dir=tmp_path,
+            llm_client=llm,
+            config=harness_v1.HarnessConfig(
+                model_name="gemini-4-neon",
+                enable_workspace_probe=False,
+                enable_prefinish_gate=False,
+                max_verify_rounds=0,
+            ),
+        )
+    )
+    assert sim.error_message is None
+    # Tool result t2 (seen in Turn 3 messages) MUST have DUPLICATE-CALL WARNING
+    t2_msg = [m for m in llm.seen_messages[2] if m.get("tool_call_id") == "t2"][0]
+    assert "DUPLICATE-CALL WARNING" in t2_msg["content"]
+    # Tool result t4 (after write_file) MUST NOT have DUPLICATE-CALL WARNING
+    t4_msg = [m for m in llm.seen_messages[4] if m.get("tool_call_id") == "t4"][0]
+    assert "DUPLICATE-CALL WARNING" not in t4_msg["content"]
+    # Tool result t6 (identical consecutive bash) MUST have DUPLICATE-CALL WARNING
+    t6_msg = [m for m in llm.seen_messages[6] if m.get("tool_call_id") == "t6"][0]
+    assert "DUPLICATE-CALL WARNING" in t6_msg["content"]
+
+
+def test_v210_stage4_model_error_preserves_stage2_deliverables(tmp_path: pathlib.Path) -> None:
+    """Regression test (v2.10): unrecoverable ModelAPIError in Stage 4 verifier preserves Stage 2 deliverables & summary cleanly."""
+
+    class Stage4FailLLM:
+        def __init__(self) -> None:
+            self.n = 0
+
+        async def chat(
+            self,
+            messages: list[dict[str, Any]],
+            tools: list[dict[str, Any]],
+            tool_choice: str = "auto",
+            model_name: str | None = None,
+        ) -> harness_v1.ModelReply:
+            self.n += 1
+            if self.n == 1:
+                return harness_v1.ModelReply(
+                    message={
+                        "role": "assistant",
+                        "content": None,
+                        "tool_calls": [
+                            {
+                                "id": "tc_w",
+                                "type": "function",
+                                "function": {
+                                    "name": "write_file",
+                                    "arguments": json.dumps({"path": "/app/out.txt", "content": "GOOD_RESULT\n"}),
+                                },
+                            }
+                        ],
+                    },
+                    finish_reason="tool_calls",
+                    input_tokens=300,
+                    output_tokens=20,
+                )
+            if self.n == 2:
+                return harness_v1.ModelReply(
+                    message={"role": "assistant", "content": "Stage 2 wrote /app/out.txt."},
+                    finish_reason="stop",
+                    input_tokens=400,
+                    output_tokens=15,
+                )
+            # Stage 4 cold verifier call fails with unrecoverable 403/429
+            raise harness_v1.ModelAPIError("HTTP 403: quota disabled", status_code=403)
+
+    sim = asyncio.run(
+        local_runner.run_local_protocol_session(
+            instruction="Write GOOD_RESULT to /app/out.txt.",
+            sandbox_dir=tmp_path,
+            llm_client=Stage4FailLLM(),
+            config=harness_v1.HarnessConfig(
+                model_name="gemini-4-neon",
+                enable_workspace_probe=False,
+                enable_prefinish_gate=True,
+                max_verify_rounds=1,
+            ),
+            agent_timeout_sec=1200,
+        )
+    )
+    assert sim.error_message is None
+    assert "Stage 2 wrote /app/out.txt." in (sim.done_message or "")
+    assert (tmp_path / "out.txt").read_text(encoding="utf-8") == "GOOD_RESULT\n"
+    assert any("verifier round 1 stopped on model error" in lg for lg in sim.logs)
+
+
+def test_v210_batch_dev_eval_kit_artifacts_export_and_validation(tmp_path: pathlib.Path) -> None:
+    """Verifies `scripts/batch_dev_eval.py` exports a kit.artifacts-compliant bundle that passes official review + materialize + read_replay with 0 errors."""
+    scripts_dir = str(ROOT / "scripts")
+    if scripts_dir not in sys.path:
+        sys.path.insert(0, scripts_dir)
+    import batch_dev_eval  # type: ignore
+    from kit import artifacts as ple_artifacts
+
+    dev_set_path = ROOT / "upstream-ple" / "eval" / "dev_set.yaml"
+    dev_set = ple_artifacts.load_dev_set(dev_set_path)
+    dev_digest = ple_artifacts.dev_set_digest(dev_set_path)
+    harness_prov, harness_entries = batch_dev_eval.compute_repo_harness_provenance(ROOT)
+
+    # Create synthetic sandbox for `data-center-site-model` with modified deliverable
+    sb = tmp_path / "sandbox"
+    ifc_path = sb / "submission" / "model.ifc"
+    ifc_path.parent.mkdir(parents=True, exist_ok=True)
+    ifc_path.write_text("ISO-10303-21;\nHEADER;\nENDSEC;\nDATA;\nENDSEC;\nEND-ISO-10303-21;\n", encoding="utf-8")
+
+    bundle_parent = tmp_path / "bundle"
+    artifacts_root = bundle_parent / ple_artifacts.ROOT
+    entry = batch_dev_eval.export_task_artifact_folder(
+        task_id="data-center-site-model",
+        dev_task=dev_set["data-center-site-model"],
+        artifacts_root=artifacts_root,
+        sandbox_root=sb,
+        session_workdir="/app/files/frontier__DCBim__p6_002",
+        initial_hashes={},
+        final_message="Synthetic deliverable exported.",
+        trajectory={"format": "ple-forge-trajectory-v1", "task_id": "data-center-site-model"},
+        run_name="pytest-run-001",
+        ended="ok",
+        reward=0.5,
+        harness_tree_digest=harness_prov.get("tree"),
+        dev_digest=dev_digest,
+    )
+    batch_dev_eval.write_kit_artifacts_manifest(
+        artifacts_root=artifacts_root,
+        dev_digest=dev_digest,
+        harness_prov=harness_prov,
+        task_entries={"data-center-site-model": entry},
+    )
+    val = batch_dev_eval.validate_exported_artifacts(
+        bundle_parent_dir=bundle_parent,
+        dev_set=dev_set,
+        dev_digest=dev_digest,
+        harness_entries=harness_entries,
+        expected_tasks=["data-center-site-model"],
+    )
+    assert val["valid"] is True, val["errors"]
+    assert val["error_count"] == 0
+    assert val["provenance"]["manifest"] == "ok"
+    assert val["provenance"]["dev_set"] == "same"
+    assert val["provenance"]["harness"] == "same"
+    assert val["replayed_tasks"] == ["data-center-site-model"]
+
+
+
+
 
 
 
