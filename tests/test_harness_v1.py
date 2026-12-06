@@ -2189,6 +2189,520 @@ def test_v28_phase_boundary_handoff_avoids_wasted_wrapup_and_stranding(tmp_path:
     assert "repaired" in (tmp_path / "output" / "report.json").read_text(encoding="utf-8")
 
 
+def test_v29_ifc4_duplicate_id_dedup_schema_and_geom_tessellation_gate(tmp_path: pathlib.Path) -> None:
+    """Regression test (v2.9): catches duplicate STEP #ids, deduplicates full schema reasons without caret truncation, and runs 3D tessellation gate."""
+    ifcopenshell = pytest.importorskip("ifcopenshell")
+
+    # 1. Broken raw STEP: duplicate #100, hex GlobalIds (first char not 0-3), raw IfcAxis2Placement3D as ObjectPlacement, scalar RelatedObjects
+    broken_ifc = tmp_path / "broken_step.ifc"
+    broken_ifc.write_text(
+        "ISO-10303-21;\n"
+        "HEADER;\n"
+        "FILE_DESCRIPTION(('IFC4'),'2;1');\n"
+        "FILE_NAME('b.ifc','2026-01-01',('A'),('O'),'','','');\n"
+        "FILE_SCHEMA(('IFC4'));\n"
+        "ENDSEC;\n"
+        "DATA;\n"
+        "#1=IFCPROJECT('b0edade65c3641ac9e6d58',$,'P',$,$,$,$,(#3),#4);\n"
+        "#3=IFCGEOMETRICREPRESENTATIONCONTEXT($,'Model',3,1.0E-5,#9,$);\n"
+        "#9=IFCAXIS2PLACEMENT3D(#10,$,$);\n"
+        "#10=IFCCARTESIANPOINT((0.,0.,0.));\n"
+        "#4=IFCUNITASSIGNMENT((#11));\n"
+        "#11=IFCSIUNIT(*,.LENGTHUNIT.,$,.METRE.);\n"
+        "#12=IFCSITE('d4f2a6fb08314e6aad98ae',$,'Site',$,$,#9,$,$,.ELEMENT.,$,$,$,$,$);\n"
+        "#15=IFCRELAGGREGATES('ff3d59390f1e46a8a8f03d',$,'PS',$,#1,#12);\n"
+        "#100=IFCBUILDING('c26687fb05fd4b4cbf7649',$,'B1',$,$,#9,$,$,.ELEMENT.,$,$,$);\n"
+        "#130=IFCCARTESIANPOINT((0.,0.));\n"
+        "#131=IFCCARTESIANPOINT((10.,0.));\n"
+        "#132=IFCCARTESIANPOINT((10.,10.));\n"
+        "#133=IFCCARTESIANPOINT((0.,10.));\n"
+        "#150=IFCPOLYLINE((#130,#131,#132,#133,#130));\n"
+        "#151=IFCARBITRARYCLOSEDPROFILEDEF(.AREA.,$,#150);\n"
+        "#152=IFCDIRECTION((0.,0.,1.));\n"
+        "#155=IFCEXTRUDEDAREASOLID(#151,#9,#152,-5.0);\n"
+        "#160=IFCSHAPEREPRESENTATION(#3,'Body','SweptSolid',(#155));\n"
+        "#161=IFCPRODUCTDEFINITIONSHAPE($,$,(#160));\n"
+        "#100=IFCBUILDING('e26687fb05fd4b4cbf7649',$,'B1',$,$,#9,#161,$,.ELEMENT.,$,$,$);\n"
+        "ENDSEC;\n"
+        "END-ISO-10303-21;\n",
+        encoding="utf-8",
+    )
+    f_bad = verifier.audit_local_file(broken_ifc)
+    assert not f_bad.ok
+    joined = " || ".join(f_bad.errors)
+    assert "duplicate STEP entity ID" in joined and "#100" in joined, joined
+    assert "non-positive/non-finite Depth" in joined, joined
+    # Full schema diagnostic reason MUST survive (not truncated at '^^^^'!) and show distinct rules
+    assert "IfcGloballyUniqueId" in joined and "0, 1, 2, or 3" in joined, joined
+    assert "ObjectPlacement" in joined, joined
+    assert "RelatedObjects" in joined, joined
+    assert "^^^^" not in joined, joined
+    assert "3D geometry tessellation failed" in joined, joined
+
+    # 2. Container audit script MUST catch the exact same issues
+    cmd = verifier.build_container_audit_script(["/app/broken_step.ifc"])
+    res = local_runner._handle_request({"type": "exec", "command": cmd}, tmp_path, "/app", None)
+    data = json.loads(res["output"])
+    assert data["passed"] is False
+    c_joined = " || ".join(data["findings"][0]["errors"])
+    assert "duplicate STEP entity ID" in c_joined
+    assert "0, 1, 2, or 3" in c_joined
+    assert "ObjectPlacement" in c_joined
+    assert "3D geometry tessellation failed" in c_joined
+
+    # 3. Clean valid IFC4 with IfcLocalPlacement & positive depth passes with 0 errors and checked Body product
+    good_ifc = tmp_path / "clean_v29.ifc"
+    m = ifcopenshell.file(schema="IFC4")
+    u_len = m.createIfcSIUnit(None, "LENGTHUNIT", None, "METRE")
+    units = m.createIfcUnitAssignment([u_len])
+    o3 = m.createIfcCartesianPoint((0.0, 0.0, 0.0))
+    dz = m.createIfcDirection((0.0, 0.0, 1.0))
+    dx = m.createIfcDirection((1.0, 0.0, 0.0))
+    ax = m.createIfcAxis2Placement3D(o3, dz, dx)
+    ctx = m.createIfcGeometricRepresentationContext(None, "Model", 3, 1e-5, ax)
+    proj = m.createIfcProject(ifcopenshell.guid.new(), None, "CleanProj", None, None, None, None, [ctx], units)
+    lp_site = m.createIfcLocalPlacement(None, ax)
+    site = m.createIfcSite(ifcopenshell.guid.new(), None, "SITE", None, None, lp_site)
+    m.createIfcRelAggregates(ifcopenshell.guid.new(), None, None, None, proj, [site])
+    pts = [m.createIfcCartesianPoint(xy) for xy in ((0.0, 0.0), (12.0, 0.0), (12.0, 8.0), (0.0, 8.0), (0.0, 0.0))]
+    prof = m.createIfcArbitraryClosedProfileDef("AREA", None, m.createIfcPolyline(pts))
+    solid = m.createIfcExtrudedAreaSolid(prof, ax, dz, 6.0)
+    srep = m.createIfcShapeRepresentation(ctx, "Body", "SweptSolid", [solid])
+    prep = m.createIfcProductDefinitionShape(None, None, [srep])
+    lp_bldg = m.createIfcLocalPlacement(lp_site, ax)
+    bldg = m.createIfcBuilding(ifcopenshell.guid.new(), None, "HallA", None, None, lp_bldg, prep)
+    m.createIfcRelAggregates(ifcopenshell.guid.new(), None, None, None, site, [bldg])
+    m.write(str(good_ifc))
+    f_ok = verifier.audit_local_file(good_ifc)
+    assert f_ok.ok, f"Unexpected errors on clean IFC4: {f_ok.errors}"
+    assert f_ok.details.get("body_products_checked") == 1
+
+
+def test_v29_live_serve_py_protocol_v1_handshake_and_cancel() -> None:
+    """End-to-end subprocess test against real `serve.py` validated frame-by-frame by `upstream-ple/kit/protocol.py`."""
+    import base64
+    import os
+    import socket
+    import subprocess
+    import threading
+    import time
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    import websockets
+    from kit import protocol as ple_protocol
+
+    def free_port() -> int:
+        with socket.socket() as s:
+            s.bind(("127.0.0.1", 0))
+            return int(s.getsockname()[1])
+
+    state = {"scenario": 1}
+
+    class MockLLM(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length") or 0)
+            body = json.loads(self.rfile.read(length) or b"{}")
+            msgs = body.get("messages") or []
+            if state["scenario"] == 2:
+                time.sleep(2.5)
+                chunks = [
+                    {"choices": [{"index": 0, "delta": {"role": "assistant", "content": "working"}, "finish_reason": None}]},
+                    {"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}], "usage": {"prompt_tokens": 40, "completion_tokens": 8}},
+                ]
+            else:
+                has_tool = any(m.get("role") == "tool" for m in msgs)
+                if not has_tool:
+                    tcs = [
+                        {"index": 0, "id": "tc_mcp", "type": "function", "function": {"name": "apps__secret_word", "arguments": "{}"}},
+                        {"index": 1, "id": "tc_wf", "type": "function", "function": {"name": "write_file", "arguments": json.dumps({"path": "/app/hello.txt", "content": "HELLO\n"})}},
+                        {"index": 2, "id": "tc_rf", "type": "function", "function": {"name": "read_file", "arguments": json.dumps({"path": "/app/hello.txt"})}},
+                        {"index": 3, "id": "tc_ex", "type": "function", "function": {"name": "bash", "arguments": json.dumps({"command": "echo OK"})}},
+                    ]
+                    chunks = [
+                        {"choices": [{"index": 0, "delta": {"role": "assistant", "tool_calls": tcs}, "finish_reason": None}]},
+                        {"choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}], "usage": {"prompt_tokens": 100, "completion_tokens": 30, "prompt_tokens_details": {"cached_tokens": 20}}},
+                    ]
+                else:
+                    chunks = [
+                        {"choices": [{"index": 0, "delta": {"role": "assistant", "content": "done: verified"}, "finish_reason": None}]},
+                        {"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}], "usage": {"prompt_tokens": 200, "completion_tokens": 15, "prompt_tokens_details": {"cached_tokens": 80}}},
+                    ]
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.end_headers()
+            for ch in chunks:
+                try:
+                    self.wfile.write(("data: " + json.dumps(ch) + "\n\n").encode())
+                    self.wfile.flush()
+                except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
+                    return
+            try:
+                self.wfile.write(b"data: [DONE]\n\n")
+                self.wfile.flush()
+            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
+                pass
+
+        def log_message(self, *args: Any) -> None:
+            pass
+
+    http_port = free_port()
+    ws_port = free_port()
+    srv = ThreadingHTTPServer(("127.0.0.1", http_port), MockLLM)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+
+    env = os.environ.copy()
+    for k in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"):
+        env.pop(k, None)
+    env.update(
+        NO_PROXY="127.0.0.1,localhost",
+        PORT=str(ws_port),
+        MODEL_NAME="gemini-4-neon",
+        MODEL_BASE_URL=f"http://127.0.0.1:{http_port}/v1",
+        MODEL_API_KEY="local-test-key",
+        ENABLE_WORKSPACE_PROBE="0",
+        ENABLE_PREFINISH_GATE="0",
+        MAX_VERIFY_ROUNDS="0",
+    )
+    proc = subprocess.Popen(
+        [sys.executable, str(ROOT / "serve.py")],
+        cwd=str(ROOT),
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+
+    async def _drive() -> None:
+        ws = None
+        for _ in range(50):
+            try:
+                ws = await websockets.connect(f"ws://127.0.0.1:{ws_port}", max_size=ple_protocol.MAX_FRAME_BYTES, proxy=None)
+                break
+            except Exception:
+                await asyncio.sleep(0.1)
+        assert ws is not None, "serve.py did not accept WebSocket"
+
+        mcp_servers = [{"name": "apps", "url": "http://127.0.0.1:8000/mcp/", "transport": "streamable-http"}]
+        await ws.send(
+            json.dumps(
+                ple_protocol.task_message(
+                    session="pytest-proto-1",
+                    instruction="Write /app/hello.txt and call secret_word.",
+                    workdir="/app",
+                    agent_timeout_sec=120,
+                    mcp_servers=mcp_servers,
+                )
+            )
+        )
+        vfs: dict[str, bytes] = {}
+        seen: list[str] = []
+        usages: list[dict[str, Any]] = []
+        done_msg: dict[str, Any] | None = None
+        async for raw in ws:
+            msg = ple_protocol.parse_frame(raw)
+            kind = msg["type"]
+            seen.append(kind)
+            if kind in ple_protocol.REQUESTS:
+                req = ple_protocol.check_request(msg)
+                rid = req["id"]
+                if kind == "http":
+                    assert ple_protocol.mcp_allows(req["url"], mcp_servers)
+                    rpc = json.loads(req["body"].decode() or "{}")
+                    mth = rpc.get("method")
+                    if mth == "initialize":
+                        ans = {"jsonrpc": "2.0", "id": rpc["id"], "result": {"protocolVersion": "2025-06-18", "capabilities": {"tools": {}}, "serverInfo": {"name": "apps", "version": "1"}}}
+                        sse = b"event: message\ndata: " + json.dumps(ans).encode() + b"\n\n"
+                        await ws.send(json.dumps({"type": "result", "id": rid, "ok": True, "status": 200, "headers": {"Content-Type": "text/event-stream", "Mcp-Session-Id": "s1"}, "body_b64": base64.b64encode(sse).decode(), "truncated": False}))
+                    elif mth == "notifications/initialized":
+                        await ws.send(json.dumps({"type": "result", "id": rid, "ok": True, "status": 202, "headers": {}, "body_b64": "", "truncated": False}))
+                    elif mth == "tools/list":
+                        ans = {"jsonrpc": "2.0", "id": rpc["id"], "result": {"tools": [{"name": "secret_word", "description": "Secret", "inputSchema": {"type": "object", "properties": {}}}]}}
+                        sse = b"event: message\ndata: " + json.dumps(ans).encode() + b"\n\n"
+                        await ws.send(json.dumps({"type": "result", "id": rid, "ok": True, "status": 200, "headers": {"Content-Type": "text/event-stream"}, "body_b64": base64.b64encode(sse).decode(), "truncated": False}))
+                    else:
+                        ans = {"jsonrpc": "2.0", "id": rpc["id"], "result": {"content": [{"type": "text", "text": "MCP-OK"}], "isError": False}}
+                        sse = b"event: message\ndata: " + json.dumps(ans).encode() + b"\n\n"
+                        await ws.send(json.dumps({"type": "result", "id": rid, "ok": True, "status": 200, "headers": {"Content-Type": "text/event-stream"}, "body_b64": base64.b64encode(sse).decode(), "truncated": False}))
+                elif kind == "write_file":
+                    vfs[req["path"]] = req["content"]
+                    await ws.send(json.dumps({"type": "result", "id": rid, "ok": True, "size": len(req["content"])}))
+                elif kind == "read_file":
+                    data = vfs.get(req["path"], b"")
+                    await ws.send(json.dumps({"type": "result", "id": rid, "ok": True, "content_b64": base64.b64encode(data).decode(), "size": len(data), "truncated": False}))
+                elif kind == "exec":
+                    await ws.send(json.dumps({"type": "result", "id": rid, "exit_code": 0, "output": "OK\n", "truncated": False, "timed_out": False}))
+            elif kind == "usage":
+                usages.append(ple_protocol.check_usage(msg))
+            elif kind == "done":
+                done_msg = msg
+                break
+            elif kind == "error":
+                raise AssertionError(f"Unexpected error frame: {msg}")
+        await ws.close()
+        assert done_msg and "verified" in done_msg.get("final_message", "")
+        for req_kind in ("http", "write_file", "read_file", "exec", "usage", "done"):
+            assert req_kind in seen, seen
+        assert vfs["/app/hello.txt"] == b"HELLO\n"
+        assert len(usages) == 2
+
+        # Session 2 on same serve.py: cancel must produce done within CANCEL_GRACE_SEC
+        state["scenario"] = 2
+        ws2 = await websockets.connect(f"ws://127.0.0.1:{ws_port}", max_size=ple_protocol.MAX_FRAME_BYTES, proxy=None)
+        await ws2.send(
+            json.dumps(
+                ple_protocol.task_message(
+                    session="pytest-cancel-2",
+                    instruction="Long memo",
+                    workdir="/app",
+                    agent_timeout_sec=300,
+                    mcp_servers=[],
+                )
+            )
+        )
+        await asyncio.sleep(0.35)
+        await ws2.send(json.dumps({"type": "cancel", "reason": "timeout"}))
+        cancel_done = None
+        async with asyncio.timeout(ple_protocol.CANCEL_GRACE_SEC):
+            async for raw in ws2:
+                msg = ple_protocol.parse_frame(raw)
+                if msg["type"] == "done":
+                    cancel_done = msg
+                    break
+        await ws2.close()
+        assert cancel_done is not None
+
+    try:
+        asyncio.run(_drive())
+    finally:
+        proc.terminate()
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+        srv.shutdown()
+
+
+def test_v29_tpm_429_compaction_recovery(tmp_path: pathlib.Path) -> None:
+    """Regression test (v2.9): TPM-429 skips compaction on small rolling-window prompts, and compacts when single prompt >= compact_at_tokens."""
+    (tmp_path / "small.txt").write_text("S" * 3_000, encoding="utf-8")
+    (tmp_path / "big1.txt").write_text("A" * 24_000, encoding="utf-8")
+    (tmp_path / "big2.txt").write_text("B" * 24_000, encoding="utf-8")
+
+    class TpmRecoverLLM:
+        def __init__(self, target_files: list[str]) -> None:
+            self.target_files = target_files
+            self.calls = 0
+            self.payload_lens: list[int] = []
+
+        async def chat(
+            self,
+            messages: list[dict[str, Any]],
+            tools: list[dict[str, Any]],
+            tool_choice: str = "auto",
+        ) -> harness_v1.ModelReply:
+            self.calls += 1
+            total_chars = sum(len(str(m.get("content") or "")) for m in messages)
+            self.payload_lens.append(total_chars)
+            if self.calls == 1:
+                return harness_v1.ModelReply(
+                    message={
+                        "role": "assistant",
+                        "content": None,
+                        "tool_calls": [
+                            {
+                                "id": f"tc_read_{i}",
+                                "type": "function",
+                                "function": {"name": "read_file", "arguments": json.dumps({"path": f"/app/{tf}"})},
+                            }
+                            for i, tf in enumerate(self.target_files)
+                        ],
+                    },
+                    finish_reason="tool_calls",
+                    input_tokens=400,
+                    output_tokens=20,
+                )
+            if self.calls == 2:
+                raise harness_v1.ModelAPIError(
+                    "HTTP 429: Quota exceeded for metric: generate_content_free_tier_input_token_count, limit: 16000",
+                    status_code=429,
+                    retry_after_sec=0.05,
+                )
+            return harness_v1.ModelReply(
+                message={"role": "assistant", "content": "Recovered cleanly."},
+                finish_reason="stop",
+                input_tokens=800,
+                output_tokens=15,
+            )
+
+    # 1. Small prompt (< compact_at_tokens) hitting rolling-window TPM-429 must NOT lose Turn-1 file contents
+    llm_small = TpmRecoverLLM(["small.txt"])
+    sim_small = asyncio.run(
+        local_runner.run_local_protocol_session(
+            instruction="Read /app/small.txt and summarize.",
+            sandbox_dir=tmp_path,
+            llm_client=llm_small,
+            config=harness_v1.HarnessConfig(
+                model_name="gemma-4-26b-a4b-it",
+                compact_at_tokens=12_000,
+                enable_workspace_probe=False,
+                enable_prefinish_gate=False,
+                max_verify_rounds=0,
+            ),
+        )
+    )
+    assert sim_small.error_message is None
+    assert llm_small.payload_lens[2] == llm_small.payload_lens[1]
+    assert not any("tpm-429 recovery: compacted" in lg for lg in sim_small.logs)
+
+    # 2. Oversized prompt (>= compact_at_tokens) with >2 tool results hitting TPM-429 MUST compact oldest while keeping latest 2 intact
+    (tmp_path / "big3.txt").write_text("C" * 16_000, encoding="utf-8")
+    llm_big = TpmRecoverLLM(["big1.txt", "big2.txt", "big3.txt"])
+    sim_big = asyncio.run(
+        local_runner.run_local_protocol_session(
+            instruction="Read /app/big1.txt, /app/big2.txt, and /app/big3.txt and summarize.",
+            sandbox_dir=tmp_path,
+            llm_client=llm_big,
+            config=harness_v1.HarnessConfig(
+                model_name="gemma-4-26b-a4b-it",
+                compact_at_tokens=12_000,
+                enable_workspace_probe=False,
+                enable_prefinish_gate=False,
+                max_verify_rounds=0,
+            ),
+        )
+    )
+    assert sim_big.error_message is None
+    assert "Recovered cleanly." in (sim_big.done_message or "")
+    assert llm_big.calls == 3
+    assert llm_big.payload_lens[2] < llm_big.payload_lens[1] - 10_000, llm_big.payload_lens
+    assert any("tpm-429 recovery: compacted" in lg for lg in sim_big.logs)
+
+
+def test_v29_multiturn_thought_tag_stripping_preserves_extra_content(tmp_path: pathlib.Path) -> None:
+    """Regression test (v2.9): strips raw `<thought>...</thought>` from assistant history on tool turns without touching `extra_content`."""
+    (tmp_path / "a.txt").write_text("hello-v29", encoding="utf-8")
+    llm = ScriptedLLM(
+        [
+            harness_v1.ModelReply(
+                message={
+                    "role": "assistant",
+                    "content": "<thought>" + ("X" * 8000) + "</thought>",
+                    "extra_content": {"google": {"thought_signature": "sig-keep-me"}},
+                    "tool_calls": [
+                        {
+                            "id": "tc_1",
+                            "type": "function",
+                            "function": {"name": "read_file", "arguments": '{"path":"/app/a.txt"}'},
+                        }
+                    ],
+                },
+                finish_reason="tool_calls",
+                input_tokens=300,
+                output_tokens=20,
+            ),
+            harness_v1.ModelReply(
+                message={"role": "assistant", "content": "<thought>All good.</thought>Done reading a.txt."},
+                finish_reason="stop",
+                input_tokens=400,
+                output_tokens=15,
+            ),
+        ]
+    )
+    sim = asyncio.run(
+        local_runner.run_local_protocol_session(
+            instruction="Read /app/a.txt.",
+            sandbox_dir=tmp_path,
+            llm_client=llm,
+            config=harness_v1.HarnessConfig(
+                model_name="gemma-4-26b-a4b-it",
+                enable_workspace_probe=False,
+                enable_prefinish_gate=False,
+                max_verify_rounds=0,
+            ),
+        )
+    )
+    assert sim.error_message is None
+    assert sim.done_message == "Done reading a.txt."
+    # On Turn 2, the Turn-1 assistant message in history MUST have `<thought>` stripped AND `extra_content` preserved!
+    turn2_asst = [m for m in llm.seen_messages[1] if m.get("role") == "assistant"][0]
+    assert turn2_asst["content"] is None
+    assert turn2_asst.get("extra_content") == {"google": {"thought_signature": "sig-keep-me"}}
+
+    # Verify streaming client uses bounded stream_read_timeout_sec instead of 1740s hang
+    cfg_stream = harness_v1.HarnessConfig(stream=True, stream_read_timeout_sec=180.0, request_timeout_sec=1740.0)
+    cli_stream = harness_v1.OpenAICompatClient(cfg_stream)
+    assert cli_stream._client.timeout.read == 180.0
+    asyncio.run(cli_stream.aclose())
+    cfg_nostream = harness_v1.HarnessConfig(stream=False, stream_read_timeout_sec=180.0, request_timeout_sec=1740.0)
+    cli_nostream = harness_v1.OpenAICompatClient(cfg_nostream)
+    assert cli_nostream._client.timeout.read == 1740.0
+    asyncio.run(cli_nostream.aclose())
+
+
+def test_v29_dependency_safe_mutating_batch_runs_sequentially(tmp_path: pathlib.Path) -> None:
+    """Regression test (v2.9): same-turn [write_file, bash] executes sequentially so bash never races an unwritten script."""
+    llm = ScriptedLLM(
+        [
+            harness_v1.ModelReply(
+                message={
+                    "role": "assistant",
+                    "content": None,
+                    "tool_calls": [
+                        {
+                            "id": "tc_w",
+                            "type": "function",
+                            "function": {
+                                "name": "write_file",
+                                "arguments": json.dumps(
+                                    {"path": "/tmp/gen_out.py", "content": "open('out.txt', 'w').write('SEQUENTIAL_OK')\n"}
+                                ),
+                            },
+                        },
+                        {
+                            "id": "tc_b",
+                            "type": "function",
+                            "function": {
+                                "name": "bash",
+                                "arguments": json.dumps({"command": "python3 /tmp/gen_out.py && cat out.txt"}),
+                            },
+                        },
+                    ],
+                },
+                finish_reason="tool_calls",
+                input_tokens=300,
+                output_tokens=40,
+            ),
+            harness_v1.ModelReply(
+                message={"role": "assistant", "content": "Wrote and executed cleanly."},
+                finish_reason="stop",
+                input_tokens=450,
+                output_tokens=15,
+            ),
+        ]
+    )
+    sim = asyncio.run(
+        local_runner.run_local_protocol_session(
+            instruction="Write and run /tmp/gen_out.py.",
+            sandbox_dir=tmp_path,
+            llm_client=llm,
+            config=harness_v1.HarnessConfig(
+                model_name="gemini-4-neon",
+                enable_workspace_probe=False,
+                enable_prefinish_gate=False,
+                max_verify_rounds=0,
+            ),
+        )
+    )
+    assert sim.error_message is None
+    assert (tmp_path / "out.txt").read_text(encoding="utf-8") == "SEQUENTIAL_OK"
+    tool_msgs = [m["content"] for m in llm.seen_messages[1] if m.get("role") == "tool"]
+    assert "SEQUENTIAL_OK" in tool_msgs[1], tool_msgs
+
+
+
+
+
+
 
 
 

@@ -4,36 +4,43 @@
 
 PLE-Forge is an open-source (Apache-2.0) multi-stage engineering agent harness designed for the Kaggle × Google [Physical-Engineering's Last Exam](https://www.kaggle.com/competitions/physical-engineerings-last-exam) benchmark across civil, structural, mechanical, and electrical engineering deliverables.
 
-## Core Architecture (`v2.7`)
+## Core Architecture (`v2.9`)
 
 1. **Contract-First Engineering Planner & Zero-Token Workspace Probe**:
-   - Deterministic `discover_workspace` probes files with symlink-realpath deduplication (`/workspace`, `/filesystem`, `/app/files`, `/app`), common-root compaction + explicit `CWD != common_root` guard, verbatim `task.md` deduplication, chronological `.eml` correspondence header ledger (`Date`/`From`/`Subject`), zero-token `.xlsx` worksheet-name index (`xl/workbook.xml`), and connected MCP server inventory before Turn 1.
-   - `extract_deliverable_contract` distinguishes mandatory deliverables (including bare & relative-subdirectory paths named after `saved as ...` / `filed as ...` / `named ...`, capturing `27/29` explicit dev-task targets) from explicitly optional or CLI-default side files (`optional_files`).
-2. **Multimodal Inspection, MCP Resilience & Bounded Parallel Tooling**:
+   - Deterministic `discover_workspace` probes files with symlink-realpath deduplication (`/workspace`, `/filesystem`, `/app/files`, `/app`), common-root compaction + explicit `CWD != common_root` guard, verbatim `task.md` deduplication, chronological `.eml` correspondence header ledger (`Date`/`From`/`Subject`), zero-token `.xlsx` worksheet-name index (`xl/workbook.xml`), PDF page-count annotation, `.dxf` layer/entity index, and connected MCP server inventory before Turn 1.
+   - `extract_deliverable_contract` distinguishes mandatory deliverables (including bare & relative-subdirectory paths named after `saved as ...` / `filed as ...` / `named ...`, capturing `27/27` explicit dev-task targets, `27/29` total) from explicitly optional or CLI-default side files (`optional_files`).
+2. **Multimodal Inspection, MCP Resilience, Cache Discipline & Dependency-Safe Batching**:
    - High-resolution `view_image` tool (1600px full-sheet overview / 2000px normalized `[x0, y0, x1, y1]` zoom crop, RGBA white-background compositing, PNG/JPG/PDF rasterization) with hysteresis image pruning (`IMAGE_PRUNE_TRIGGER=8` → `MAX_LIVE_IMAGES=3`, decoupled from text truncation) so multi-sheet drawing surveys preserve KV prefix cache.
+   - Multi-turn `<thought>...</thought>` history stripping for open-weight thinking models (`Gemma 4`, preserving `extra_content` thought signatures for Gemini 4 and Claude thinking blocks) plus `keep_last=2` compaction protection (preventing Turn-1 file-read loss under TPM compaction).
    - Dual-mode Streamable-HTTP MCP hub (`direct` vs paginated `catalog` with `server`/`offset`/`limit` & OR-fallback), parallel startup retries, session-expired auto-reinitialization, transient 5xx retry for read-only calls, `-32602` schema hints, and full `MCPError` containment.
-   - Bounded 6-way parallel tool execution (`asyncio.gather`), Gemini parallel streaming slot deduplication, mid-stream error & premature-EOS recovery, `finish_reason="length"` continuation, server-aware `Retry-After` backoff, and graceful phase wrap-up fall-through.
+   - Dependency-safe bounded parallel execution (pure read-only batches run 6-way parallel via `asyncio.gather`; batches containing mutating tools like `[write_file, bash]` execute sequentially in exact order to prevent file-write races), bounded per-chunk `stream_read_timeout_sec` SSE stall recovery (`240s` Stage-2 default), Gemini parallel streaming slot deduplication, mid-stream error recovery, `finish_reason="length"` continuation, server-aware `Retry-After` backoff, and zero-waste Stage 2→4 handoff.
 3. **Deterministic Pre-Finish Artifact Gate (`verifier.py`)**:
    - Deep recursive ZIP and standalone integrity checks across `.xlsx`, `.docx`, `.pdf`, `.dxf`, `.ifc`, `.csv`, `.json`, and `.py`:
      - **CSV**: header/ragged-column checks, `NaN`/`Inf`, Excel error tokens, and placeholders (standalone and inside ZIP).
      - **DXF**: `ezdxf` `doc.audit()`, entity/layer counts, `TEXT`/`MTEXT` placeholder checks, and finite coordinate validation.
      - **Excel**: uncached formula guard (`data_only=True` vs `data_only=False`), error tokens, `NaN`/`Inf`, and placeholder checks.
-     - **IFC4 BIM**: `IfcProject`/`IfcProduct` presence, finite `IfcCartesianPoint` coordinates, and `ifcopenshell.validate(..., express_rules=True)`.
+     - **IFC4 BIM**: STEP duplicate `#id` guard, `IfcProject`/`IfcProduct`/`IfcShapeRepresentation` presence, finite `IfcCartesianPoint` coordinates, positive `IfcExtrudedAreaSolid.Depth`, rule-deduplicated non-truncated `ifcopenshell.validate(..., express_rules=False)` schema gate (with EXPRESS WHERE-rules surfaced as non-blocking advisories), and `ifcopenshell.geom.create_shape` 3D Body tessellation gate.
      - **Isolated `.py` Deliverable Scratch Execution**: runs `[python, script, tmp_out]` in an empty scratch directory, verifying `sys.argv[1]` output creation and auditing the generated artifact.
-   - **Placeholder & Unmodified Stub Blocker**, **Inline `.docx` Template Marker Guard (`[TBD]`/`[INSERT ...]`/`{{...}}`)**, **Misplaced/Mirrored Deliverable Path Recovery Hint** (e.g., `/filesystem/filesystem/...` vs `/filesystem/...`), and **Rubric Workspace-Diff Hygiene**.
+   - **Placeholder & Unmodified Stub Blocker**, **Inline `.docx` Template Marker Guard (`[TBD]`/`[INSERT ...]`/`{{...}}`)**, **Zero-Token Double-Prefix Mirror Auto-Sync (`/filesystem/filesystem/...` → `/filesystem/...`)**, **Misplaced Deliverable Path Recovery Hints**, and **Rubric Workspace-Diff Hygiene**.
    - **Independent Read-Only Verifier Sub-Pass**: Deterministic-audit short-circuit on missing/corrupt deliverables; otherwise dedicated read-only verifier turn (with zero-token ZIP-member & XLSX-sheet inventory forwarded in the audit summary, `view_image`, and read-only MCP via `MUTATING_MCP_RE`).
+
+## Pre-Submission Verification Status
+
+- Official `upstream-ple/kit` non-Docker checks: `submission.yaml` (`google-cloud/gemini-4-neon`) **PASS**, `KEY_RE` secret scan (`0` hits across `2.44 MiB`), `0` LFS pointers/submodules/CRLF scripts, `git ls-files data/hf_meta` **EMPTY** (`0` files).
+- Live subprocess `serve.py` Protocol v1 WebSocket handshake validated frame-by-frame by `kit/protocol.py` (`0.53s` listen, `http` MCP + `write_file` + `read_file` + `exec` + `usage` + `done` + `0.00s` `cancel` response).
+- Unit & end-to-end Protocol v1 regression suite: **`48/48` pytest passing**.
 
 ## Repository Layout
 
 - `submission.yaml` — Target Stage 2 model declaration (`google-cloud/gemini-4-neon`)
 - `serve.py` — Official TaskBridge HTTP/WebSocket v1 server entrypoint
-- `harness_v1.py` — Core agent loop, multimodal tooling, resilient MCP hub, parallel execution, and context/cache management
-- `verifier.py` — Deterministic artifact gate, deliverable contract parser, and frozen competition pricing
+- `harness_v1.py` — Core agent loop, multimodal tooling, resilient MCP hub, dependency-safe execution, and context/cache management
+- `verifier.py` — Deterministic artifact gate (including IFC4 3D tessellation & schema dedup), deliverable contract parser, and frozen competition pricing
 - `local_runner.py` — Cross-platform local Protocol v1 WebSocket runner & Windows sandbox adapter
 - `eval_dev_task.py` — General-purpose local dev-task evaluator with Dockerfile `COPY`/`WORKDIR`/`ln -s` staging & Pareto telemetry
 - `taskbridge.py` — Official PLE TaskBridge Protocol v1 client/server bindings
 - `live_e2e_smoke.py` — End-to-end live model smoke test
-- `tests/test_harness_v1.py` — Unit & Protocol v1 regression test suite (`39/39` passing)
+- `tests/test_harness_v1.py` — Unit & live subprocess Protocol v1 regression test suite (`48/48` passing)
 - `writeup/` — Stage-1 Kaggle Writeup draft (`WRITEUP_DRAFT.md`) and 300-DPI automated figure generator (`generate_figures.py`)
 - `SPEC.md` — Competition specification, frozen pricing table, and engineering architecture notes
 

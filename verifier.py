@@ -546,11 +546,85 @@ def _check_csv(path: pathlib.Path, finding: ArtifactFinding) -> None:
     _audit_csv_bytes(path.read_bytes(), path.name, finding.errors, finding.warnings, finding.details)
 
 
+def _format_ifc_validation_statements(
+    statements: list[Any], max_rules: int = 6, max_chars: int = 300
+) -> list[str]:
+    """Formats & deduplicates `ifcopenshell.validate` messages, stripping ASCII carets and preserving the rule/reason."""
+    grouped: dict[str, list[Any]] = {}
+    for stmt in statements:
+        raw = str(stmt.get("message", stmt)) if isinstance(stmt, dict) else str(stmt)
+        lines = [
+            ln.strip()
+            for ln in raw.splitlines()
+            if ln.strip() and not (set(ln.strip()) <= {"^", "~", "-"})
+        ]
+        inst = ""
+        rest: list[str] = []
+        for ln in lines:
+            if ln == "On instance:":
+                continue
+            if ln.startswith("#") and not inst:
+                inst = ln[:100]
+            else:
+                rest.append(ln)
+        reason = " | ".join(rest) if rest else raw.strip()
+        key = re.sub(r"#\d+", "#N", re.sub(r"'[^']*'", "'...'", reason))[:120]
+        summary = f"{inst} -> {reason}" if inst else reason
+        if key not in grouped:
+            grouped[key] = [1, summary[:max_chars]]
+        else:
+            grouped[key][0] += 1
+    out: list[str] = []
+    for cnt, msg in list(grouped.values())[:max_rules]:
+        out.append(f"[{cnt}x] {msg}" if cnt > 1 else msg)
+    return out
+
+
+def _find_duplicate_step_ids(text: str) -> list[str]:
+    """Returns duplicate STEP entity IDs (`#100=...`) in an IFC file's DATA section."""
+    seen: set[str] = set()
+    dups: list[str] = []
+    for eid in re.findall(r"^\s*(#\d+)\s*=", text, re.M):
+        if eid in seen and eid not in dups:
+            dups.append(eid)
+        seen.add(eid)
+    return dups
+
+
+def _product_has_3d_body(prod: Any) -> bool:
+    """Returns True if an IfcProduct carries a 3D Body/solid representation (excluding 2D-only curves/axes)."""
+    rep_def = getattr(prod, "Representation", None)
+    if rep_def is None:
+        return False
+    reps = getattr(rep_def, "Representations", None) or ()
+    for r in reps:
+        rid = str(getattr(r, "RepresentationIdentifier", "") or "").lower()
+        rtype = str(getattr(r, "RepresentationType", "") or "").lower()
+        if rid == "body" or rtype in (
+            "sweptsolid",
+            "brep",
+            "tessellation",
+            "csg",
+            "clipping",
+            "advancedsweptsolid",
+            "mappedrepresentation",
+        ):
+            return True
+    return False
+
+
 def _check_ifc(path: pathlib.Path, finding: ArtifactFinding) -> None:
-    head = path.read_bytes()[:256].decode("utf-8", errors="replace")
+    raw_bytes = path.read_bytes()
+    head = raw_bytes[:256].decode("utf-8", errors="replace")
     if "ISO-10303-21" not in head:
         finding.errors.append("ifc missing ISO-10303-21 STEP header")
         return
+    if len(raw_bytes) <= 40 * 1024 * 1024:
+        dups = _find_duplicate_step_ids(raw_bytes.decode("utf-8", errors="replace"))
+        if dups:
+            finding.errors.append(
+                f"ifc contains {len(dups)} duplicate STEP entity ID(s): {', '.join(dups[:8])}"
+            )
     try:
         import ifcopenshell  # type: ignore
 
@@ -588,6 +662,13 @@ def _check_ifc(path: pathlib.Path, finding: ArtifactFinding) -> None:
                 bad_pts += 1
         if bad_pts:
             finding.errors.append(f"ifc contains {bad_pts} IfcCartesianPoint(s) with NaN/Inf coordinates")
+        bad_depths = 0
+        for ext in model.by_type("IfcExtrudedAreaSolid"):
+            d = getattr(ext, "Depth", None)
+            if not isinstance(d, (int, float)) or not math.isfinite(d) or d <= 0:
+                bad_depths += 1
+        if bad_depths:
+            finding.errors.append(f"ifc contains {bad_depths} IfcExtrudedAreaSolid(s) with non-positive/non-finite Depth")
         try:
             import ifcopenshell.validate  # type: ignore
 
@@ -595,18 +676,40 @@ def _check_ifc(path: pathlib.Path, finding: ArtifactFinding) -> None:
             v_schema = ifcopenshell.validate.json_logger()
             ifcopenshell.validate.validate(model, v_schema, express_rules=False)
             if v_schema.statements:
-                sample = [str(s.get("message", s))[:160] for s in v_schema.statements[:5]]
+                sample = _format_ifc_validation_statements(v_schema.statements, max_rules=6, max_chars=300)
                 finding.errors.append(
-                    f"ifc schema validation failed ({len(v_schema.statements)} violations): {'; '.join(sample)}"
+                    f"ifc schema validation failed ({len(v_schema.statements)} violations across {len(sample)} rule(s)): {'; '.join(sample)}"
                 )
             else:
                 # Advisory: EXPRESS WHERE-rules (e.g. optional ObjectPlacement WR1) surfaced as warnings, never hard-blocking valid STEP solids.
                 v_expr = ifcopenshell.validate.json_logger()
                 ifcopenshell.validate.validate(model, v_expr, express_rules=True)
                 if v_expr.statements:
-                    sample = [str(s.get("message", s))[:140] for s in v_expr.statements[:3]]
+                    sample = _format_ifc_validation_statements(v_expr.statements, max_rules=3, max_chars=180)
                     finding.warnings.append(
                         f"ifc EXPRESS WHERE-rule advisory ({len(v_expr.statements)}): {'; '.join(sample)}"
+                    )
+        except ImportError:
+            pass
+        try:
+            import ifcopenshell.geom  # type: ignore
+
+            body_prods = [pr for pr in products if _product_has_3d_body(pr)]
+            if body_prods:
+                settings = ifcopenshell.geom.settings()
+                geom_errs: list[str] = []
+                for pr in body_prods[:40]:
+                    try:
+                        sh = ifcopenshell.geom.create_shape(settings, pr)
+                        verts = getattr(sh.geometry, "verts", ())
+                        if len(verts) < 9:
+                            geom_errs.append(f"{pr.is_a()}({getattr(pr, 'Name', '')}): <3 vertices")
+                    except Exception as gexc:
+                        geom_errs.append(f"{pr.is_a()}({getattr(pr, 'Name', '')}): {str(gexc)[:110]}")
+                finding.details["body_products_checked"] = min(len(body_prods), 40)
+                if geom_errs:
+                    finding.errors.append(
+                        f"ifc 3D geometry tessellation failed on {len(geom_errs)}/{min(len(body_prods), 40)} Body product(s): {'; '.join(geom_errs[:4])}"
                     )
         except ImportError:
             pass
@@ -1231,11 +1334,53 @@ def audit_docx_bytes(raw_bytes, label, errors):
     except Exception as exc:
         errors.append(f"{label}: docx XML error {exc}")
 
+def _fmt_ifc_stmts(stmts, max_rules=6, max_chars=300):
+    grouped = {}
+    for s in stmts:
+        raw = str(s.get("message", s)) if isinstance(s, dict) else str(s)
+        lines = [ln.strip() for ln in raw.splitlines() if ln.strip() and not (set(ln.strip()) <= {"^", "~", "-"})]
+        inst, rest = "", []
+        for ln in lines:
+            if ln == "On instance:":
+                continue
+            if ln.startswith("#") and not inst:
+                inst = ln[:100]
+            else:
+                rest.append(ln)
+        reason = " | ".join(rest) if rest else raw.strip()
+        key = re.sub(r"#\d+", "#N", re.sub(r"'[^']*'", "'...'", reason))[:120]
+        summary = f"{inst} -> {reason}" if inst else reason
+        if key not in grouped:
+            grouped[key] = [1, summary[:max_chars]]
+        else:
+            grouped[key][0] += 1
+    return [f"[{c}x] {m}" if c > 1 else m for c, m in list(grouped.values())[:max_rules]]
+
+def _has_3d_body(prod):
+    rd = getattr(prod, "Representation", None)
+    if rd is None:
+        return False
+    for r in (getattr(rd, "Representations", None) or ()):
+        rid = str(getattr(r, "RepresentationIdentifier", "") or "").lower()
+        rt = str(getattr(r, "RepresentationType", "") or "").lower()
+        if rid == "body" or rt in ("sweptsolid", "brep", "tessellation", "csg", "clipping", "advancedsweptsolid", "mappedrepresentation"):
+            return True
+    return False
+
 def audit_ifc_file(fp, label, errors, details=None, warnings=None):
-    head = pathlib.Path(fp).read_bytes()[:256].decode("utf-8", errors="replace")
+    raw_b = pathlib.Path(fp).read_bytes()
+    head = raw_b[:256].decode("utf-8", errors="replace")
     if "ISO-10303-21" not in head:
         errors.append(f"{label}: missing ISO-10303-21 header")
         return
+    if len(raw_b) <= 40 * 1024 * 1024:
+        seen_ids, dups = set(), []
+        for eid in re.findall(r"^\s*(#\d+)\s*=", raw_b.decode("utf-8", errors="replace"), re.M):
+            if eid in seen_ids and eid not in dups:
+                dups.append(eid)
+            seen_ids.add(eid)
+        if dups:
+            errors.append(f"{label}: ifc has {len(dups)} duplicate STEP entity ID(s): {', '.join(dups[:8])}")
     try:
         import ifcopenshell
         m = ifcopenshell.open(str(fp))
@@ -1261,19 +1406,42 @@ def audit_ifc_file(fp, label, errors, details=None, warnings=None):
         )
         if bad_pts:
             errors.append(f"{label}: ifc has {bad_pts} IfcCartesianPoint(s) with NaN/Inf coordinates")
+        bad_depths = sum(
+            1 for ext in m.by_type("IfcExtrudedAreaSolid")
+            if not isinstance(getattr(ext, "Depth", None), (int, float)) or not math.isfinite(ext.Depth) or ext.Depth <= 0
+        )
+        if bad_depths:
+            errors.append(f"{label}: ifc has {bad_depths} IfcExtrudedAreaSolid(s) with non-positive/non-finite Depth")
         try:
             import ifcopenshell.validate
             v_schema = ifcopenshell.validate.json_logger()
             ifcopenshell.validate.validate(m, v_schema, express_rules=False)
             if v_schema.statements:
-                sample = [str(s.get("message", s))[:140] for s in v_schema.statements[:5]]
-                errors.append(f"{label}: ifc schema violations ({len(v_schema.statements)}): {'; '.join(sample)}")
+                sample = _fmt_ifc_stmts(v_schema.statements, max_rules=6, max_chars=300)
+                errors.append(f"{label}: ifc schema violations ({len(v_schema.statements)} across {len(sample)} rule(s)): {'; '.join(sample)}")
             elif warnings is not None:
                 v_expr = ifcopenshell.validate.json_logger()
                 ifcopenshell.validate.validate(m, v_expr, express_rules=True)
                 if v_expr.statements:
-                    sample = [str(s.get("message", s))[:120] for s in v_expr.statements[:3]]
+                    sample = _fmt_ifc_stmts(v_expr.statements, max_rules=3, max_chars=180)
                     warnings.append(f"{label}: ifc EXPRESS WHERE-rule advisory ({len(v_expr.statements)}): {'; '.join(sample)}")
+        except ImportError:
+            pass
+        try:
+            import ifcopenshell.geom
+            body_prods = [pr for pr in prods if _has_3d_body(pr)]
+            if body_prods:
+                settings = ifcopenshell.geom.settings()
+                gerrs = []
+                for pr in body_prods[:40]:
+                    try:
+                        sh = ifcopenshell.geom.create_shape(settings, pr)
+                        if len(getattr(sh.geometry, "verts", ())) < 9:
+                            gerrs.append(f"{pr.is_a()}({getattr(pr, 'Name', '')}): <3 vertices")
+                    except Exception as gexc:
+                        gerrs.append(f"{pr.is_a()}({getattr(pr, 'Name', '')}): {str(gexc)[:110]}")
+                if gerrs:
+                    errors.append(f"{label}: ifc 3D geometry tessellation failed on {len(gerrs)}/{min(len(body_prods), 40)} Body product(s): {'; '.join(gerrs[:4])}")
         except ImportError:
             pass
     except ImportError:

@@ -75,6 +75,10 @@ CONTEXT_FULL_RE = re.compile(
     r"|exceed[^.]{0,40}(token|context)",
     re.I,
 )
+TPM_LIMIT_RE = re.compile(
+    r"input_token_count|tokens?\s+per\s+minute|\btpm\b",
+    re.I,
+)
 
 # Fields handled explicitly when merging streamed OpenAI deltas; any extra field
 # (such as Gemini's `extra_content` thought signature) is preserved verbatim.
@@ -99,9 +103,10 @@ MANDATORY ENGINEERING PROTOCOL:
 1. DOCUMENT GOVERNANCE & BATCHING FIRST: The Workspace Snapshot below already lists workspace files — do NOT waste Turn 1 running `ls`/`find` on already-listed directories. Before calculating anything, inspect ALL correspondence (`.eml`, RFIs, addenda, memos) and governing criteria/specs to identify which revision governs and ignore superseded revisions. Batch independent tool calls in parallel (up to 6 per turn) or write one Python inspection script under `/tmp/` to extract key sections from multiple PDFs/spreadsheets/CAD files in a single turn instead of reading one file per turn. For large multi-page reference PDFs (>20 pages), query by TOC/keyword in Python rather than dumping full text to stdout.
 2. TWO-STAGE PARALLEL VISUAL INSPECTION OF DRAWINGS & SCHEMATICS: Whenever the project includes engineering drawings, plans, sections, schedules, or schematics (`.png`, `.jpg`, `.pdf`), batch independent `view_image(path)` calls in parallel (4-6 sheets per turn, not 1 per turn!) to survey full sheets quickly while preserving KV prefix cache. Record exact dimensions, schedules, and coordinates in your notes or `/tmp/` immediately after viewing, then zoom into dense callout zones (plan grid, notes, schedules, title/revision block) using normalized `crop=[x0, y0, x1, y1]` — NEVER guess blurry callouts, grid letters, or revision dates from a downscaled overview.
 3. HARD CONSTRAINTS BEFORE OPTIMIZATION (G = 1 GATE): Many tasks score `0.4*p + 0.6*G*O'` where breaking ANY single hard safety, code, clearance, or schema constraint sets G = 0 and forfeits 60% of the score. List every hard constraint first and verify ALL of them programmatically with Python (`scipy`, `numpy`, `ifcopenshell`, `ezdxf`, `shapely`, `pulp`, `ortools`, `z3`, `openpyxl`, `python-docx`, `pymupdf`) — NEVER rely on mental math or eyeballing drawings.
-4. EARLY COMPLETE DRAFT: Write a complete, valid first version of every required deliverable well before the deadline (aim for <= 35% of time budget), then refine, optimize cost/objective O', and verify in place. Keep temporary scratch scripts under `/tmp/` so deliverable directories stay clean.
-5. REAL BINARY FORMATS, EXCEL CACHING & ISOLATED SCRIPT TESTING:
+4. EARLY COMPLETE DRAFT & SCRIPT CONSOLIDATION: Consolidate parsing, constraint solving, programmatic self-verification assertions, and deliverable export into ONE `/tmp/` solver script so a complete, valid first draft of every required deliverable is written on disk early (aim for Turn 3–5 and <= 35% of time budget), then refine, optimize cost/objective O', and verify in place. Do NOT burn turns on redundant package-import checks already shown in the Workspace Snapshot or multiple disconnected exploratory scripts before emitting a working draft.
+5. REAL BINARY FORMATS, IFC4 BIM, EXCEL CACHING & ISOLATED SCRIPT TESTING:
    - CRITICAL EXCEL RULE: Graders read `.xlsx` via `openpyxl(..., data_only=True)`. NEVER leave uncached Excel formulas (they read as `None`!) or `TBD/TBA/TODO/XXX` placeholders — write explicit computed numeric values directly OR recalculate via `libreoffice --headless --convert-to xlsx` and verify with `data_only=True`.
+   - CRITICAL IFC4 BIM RULE: Whether writing raw STEP text or using `ifcopenshell`, ALWAYS emit valid 22-character IFC base64 `GlobalId`s (first char in `0-3`, alphabet `0-9A-Za-z_$` via `ifcopenshell.guid.new()` or standard 128-bit base64 — NEVER hex UUID substrings!), wrap placements in `IfcLocalPlacement` (or `$`, NEVER raw `IfcAxis2Placement3D`), pass `RelatedObjects` as a tuple `(#a,#b)`, keep STEP `#id`s unique, and verify positive extrusion depths, `ifcopenshell.validate(..., express_rules=False)`, and `ifcopenshell.geom.create_shape` tessellation when `ifcopenshell` is installed.
    - HEADLESS SCRIPT RULE: For any deliverable Python script (e.g., `output/solution.py`), verify it honors `sys.argv[1]` and has ZERO hidden relative-path reads from the workspace by copying it into `/tmp/ple_scratch_test/` and running it from that empty directory!
    - CONSTRAINT REGISTER PRECISION: Only list verified governing clauses from active documents; never spam irrelevant or superseded clauses (precision-gated registers can void the entire register!).
    - WORKSPACE HYGIENE: NEVER modify pristine input files and keep ALL temporary scratch scripts/images strictly under `/tmp/` (rubric graders diff the workspace!).
@@ -139,6 +144,7 @@ class HarnessConfig:
     enable_workspace_probe: bool = True
     stream: bool = True
     request_timeout_sec: float = 1740.0  # safely below 1800s egress idle timeout
+    stream_read_timeout_sec: float = 240.0  # per-chunk SSE idle timeout to catch half-open TCP stalls
 
     @classmethod
     def from_env(cls) -> "HarnessConfig":
@@ -175,6 +181,9 @@ class HarnessConfig:
             enable_workspace_probe=os.environ.get("ENABLE_WORKSPACE_PROBE", "1")
             != "0",
             stream=os.environ.get("PLE_STREAM", "1") != "0",
+            stream_read_timeout_sec=float(
+                os.environ.get("STREAM_READ_TIMEOUT_SEC", "240")
+            ),
         )
 
 
@@ -441,10 +450,15 @@ class OpenAICompatClient:
 
     def __init__(self, config: HarnessConfig):
         self.config = config
+        read_t = (
+            min(config.request_timeout_sec, config.stream_read_timeout_sec)
+            if config.stream
+            else config.request_timeout_sec
+        )
         self._client = httpx.AsyncClient(
             timeout=httpx.Timeout(
                 connect=60.0,
-                read=config.request_timeout_sec,
+                read=read_t,
                 write=120.0,
                 pool=60.0,
             ),
@@ -538,7 +552,9 @@ class OpenAICompatClient:
                 cache_read_tokens=int(details.get("cached_tokens") or 0),
             )
         except httpx.HTTPError as exc:
-            raise ModelAPIError(f"transport error: {exc}", status_code=None) from exc
+            raise ModelAPIError(
+                f"transport error ({type(exc).__name__}): {exc}", status_code=None
+            ) from exc
 
 
 # ---------------------------------------------------------------------------
@@ -1228,11 +1244,13 @@ def prune_old_images(
     return excess
 
 
-def compact_old_tool_results(messages: list[dict[str, Any]]) -> int:
+def compact_old_tool_results(
+    messages: list[dict[str, Any]], keep_last: int = 2
+) -> int:
     """Shortens older tool outputs and prunes older base64 images to preserve context & cost."""
     pruned = prune_old_images(messages, keep_images=MAX_LIVE_IMAGES)
 
-    # 2. Shorten older long tool outputs
+    # 2. Shorten older long tool outputs (protecting the most recent `keep_last` outputs)
     tool_indices = [
         i
         for i, m in enumerate(messages)
@@ -1240,10 +1258,15 @@ def compact_old_tool_results(messages: list[dict[str, Any]]) -> int:
         and isinstance(m.get("content"), str)
         and len(m["content"]) > 2 * CUT_KEEP
     ]
-    if len(tool_indices) <= KEEP_RECENT_RESULTS:
-        cut = tool_indices[: max(1, len(tool_indices) // 2)] if tool_indices else []
+    if keep_last > 0 and len(tool_indices) <= keep_last:
+        cut: list[int] = []
+    elif len(tool_indices) <= KEEP_RECENT_RESULTS:
+        end_cut = max(1, len(tool_indices) // 2) if tool_indices else 0
+        if keep_last > 0:
+            end_cut = min(end_cut, max(0, len(tool_indices) - keep_last))
+        cut = tool_indices[:end_cut]
     else:
-        cut = tool_indices[:-KEEP_RECENT_RESULTS]
+        cut = tool_indices[: -max(KEEP_RECENT_RESULTS, keep_last)]
     for idx in cut:
         messages[idx]["content"] = (
             messages[idx]["content"][:CUT_KEEP]
@@ -1251,6 +1274,15 @@ def compact_old_tool_results(messages: list[dict[str, Any]]) -> int:
         )
         pruned += 1
     return pruned
+
+
+def _is_parallel_safe_tool(name: str, mcp: MCPHub) -> bool:
+    """Returns True only for pure read-only tools safe to run concurrently via asyncio.gather."""
+    if name in ("read_file", "view_image", "mcp_find"):
+        return True
+    if name in mcp.direct_map and not MUTATING_MCP_RE.search(name):
+        return True
+    return False
 
 
 class PLEForgeHarness:
@@ -1317,7 +1349,7 @@ class PLEForgeHarness:
                         chat_task.cancel()
             except ModelAPIError as exc:
                 if exc.status_code == 400 and CONTEXT_FULL_RE.search(str(exc)):
-                    n = compact_old_tool_results(messages)
+                    n = compact_old_tool_results(messages, keep_last=0)
                     if n > 0:
                         await session.log(f"context overflow recovered: compacted {n} tool outputs")
                         continue
@@ -1331,6 +1363,12 @@ class PLEForgeHarness:
                 if not retryable or attempts > MAX_API_RETRIES:
                     raise
                 if exc.status_code == 429:
+                    if TPM_LIMIT_RE.search(str(exc)) and self.config.compact_at_tokens <= 32_000:
+                        est_toks = sum(len(str(m.get("content") or "")) for m in messages) // 3
+                        if est_toks >= self.config.compact_at_tokens:
+                            n_tpm = compact_old_tool_results(messages)
+                            if n_tpm > 0:
+                                await session.log(f"tpm-429 recovery: compacted {n_tpm} older tool output(s)")
                     if exc.retry_after_sec is not None:
                         wait = max(1.0, min(exc.retry_after_sec + 1.0, 65.0))
                     else:
@@ -1366,14 +1404,15 @@ class PLEForgeHarness:
                     output_tokens=reply.output_tokens,
                     cache_read_tokens=reply.cache_read_tokens,
                 )
+                eff_cooldown = 2 if self.config.compact_at_tokens <= 32_000 else COMPACT_COOLDOWN_TURNS
                 if (
                     reply.input_tokens >= self.config.compact_at_tokens
-                    and (self.total_calls - self._last_compact_call) >= COMPACT_COOLDOWN_TURNS
+                    and (self.total_calls - self._last_compact_call) >= eff_cooldown
                 ):
                     n_comp = compact_old_tool_results(messages)
                     if n_comp > 0:
                         self._last_compact_call = self.total_calls
-                        await session.log(f"proactive compaction pruned {n_comp} items (prefix-cache cooldown={COMPACT_COOLDOWN_TURNS})")
+                        await session.log(f"proactive compaction pruned {n_comp} items (prefix-cache cooldown={eff_cooldown})")
             return reply
 
     async def _run_loop(
@@ -1464,6 +1503,11 @@ class PLEForgeHarness:
             text = (msg.get("content") or "").strip() if isinstance(msg.get("content"), str) else ""
             clean_text = _clean_final_text(text)
             tool_calls = msg.get("tool_calls") or []
+            # Strip raw `<thought>...</thought>` tags from multi-turn assistant history
+            # (Gemma 4 / open-weight thinking models emit literal `<thought>` in content;
+            # Gemini 4 `extra_content` signatures & Claude thinking blocks stay untouched).
+            if isinstance(msg.get("content"), str) and "<thought>" in msg["content"].lower():
+                msg["content"] = clean_text if clean_text else (None if tool_calls else "")
             full_clean = f"{cut_head}\n{clean_text}".strip() if cut_head and clean_text else (cut_head or clean_text)
             if record_final and full_clean and (not tool_calls or not session.final_message):
                 session.final_message = full_clean
@@ -1485,9 +1529,13 @@ class PLEForgeHarness:
                         {
                             "role": "user",
                             "content": (
-                                "Your reply was cut off at the output limit; continue cleanly where you stopped."
-                                if reply.finish_reason == "length"
-                                else "Continue the task and produce your deliverables or final engineering summary."
+                                "Your reply hit the output token limit before emitting a tool call or final answer. Keep reasoning concise and emit your concrete tool call(s) now."
+                                if (reply.finish_reason == "length" and not clean_text)
+                                else (
+                                    "Your reply was cut off at the output limit; continue cleanly where you stopped."
+                                    if reply.finish_reason == "length"
+                                    else "Continue the task and produce your deliverables or final engineering summary."
+                                )
                             ),
                         }
                     )
@@ -1541,10 +1589,13 @@ class PLEForgeHarness:
                         self.mcp_calls_made += 1
                 return tc["id"], res_str, img_att
 
-            if len(tool_calls) > 1:
+            if len(tool_calls) > 1 and all(
+                _is_parallel_safe_tool(str((tc.get("function") or {}).get("name") or ""), mcp)
+                for tc in tool_calls
+            ):
                 batch_results = await asyncio.gather(*(_run_one(tc) for tc in tool_calls))
             else:
-                batch_results = [await _run_one(tool_calls[0])]
+                batch_results = [await _run_one(tc) for tc in tool_calls]
 
             attached_images: list[dict[str, Any]] = []
             batch_all_failed = True
@@ -1773,7 +1824,7 @@ class PLEForgeHarness:
             100.0 * self.total_cache_read_tokens / max(self.total_input_tokens, 1)
         )
         await session.log(
-            f"PLE-Forge v2.8 finished: calls={self.total_calls} "
+            f"PLE-Forge v2.9 finished: calls={self.total_calls} "
             f"cache_hit={cache_pct:.1f}% est_cost_usd=${self.total_cost_usd:.4f}"
         )
         return summary or session.final_message

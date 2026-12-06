@@ -74,6 +74,11 @@ async def run_dev_task(
     timeout_sec: int,
     max_verify_rounds: int,
     out_dir: pathlib.Path | None,
+    reasoning_effort: str | None = None,
+    compact_at_tokens: int = 160_000,
+    stream_read_timeout_sec: float = 120.0,
+    max_output_tokens: int = 16384,
+    stream: bool = True,
 ) -> dict[str, Any]:
     instr_path = task_dir / "instruction.md"
     if not instr_path.is_file():
@@ -118,16 +123,20 @@ async def run_dev_task(
             shutil.copytree(src_fs, staged_fs, ignore=ignore_pat)
             session_workdir = "/"
 
+        eff = reasoning_effort if reasoning_effort is not None else ("low" if provider == "gemini" else "")
         cfg = harness_v1.HarnessConfig(
             model_name=model_name,
             model_base_url=base_url,
             model_api_key=api_key,
-            reasoning_effort="low" if provider == "gemini" else "",
-            max_output_tokens=16384,
+            reasoning_effort=eff,
+            max_output_tokens=max_output_tokens,
+            compact_at_tokens=compact_at_tokens,
             enable_workspace_probe=True,
             enable_prefinish_gate=True,
             max_verify_rounds=max_verify_rounds,
-            stream=True,
+            stream=stream,
+            stream_read_timeout_sec=stream_read_timeout_sec,
+            request_timeout_sec=240.0 if not stream else 1740.0,
         )
 
         sim = await local_runner.run_local_protocol_session(
@@ -242,6 +251,11 @@ def main() -> None:
     ap.add_argument("--model", default="gemini-3.5-flash-lite")
     ap.add_argument("--timeout-sec", type=int, default=180)
     ap.add_argument("--max-verify-rounds", type=int, default=1)
+    ap.add_argument("--reasoning-effort", default=None)
+    ap.add_argument("--compact-at-tokens", type=int, default=160_000)
+    ap.add_argument("--stream-read-timeout", type=float, default=120.0)
+    ap.add_argument("--max-output-tokens", type=int, default=16384)
+    ap.add_argument("--no-stream", action="store_true")
     ap.add_argument("--out-dir", type=pathlib.Path, default=None)
     args = ap.parse_args()
     rep = asyncio.run(
@@ -252,6 +266,11 @@ def main() -> None:
             args.timeout_sec,
             args.max_verify_rounds,
             args.out_dir,
+            reasoning_effort=args.reasoning_effort,
+            compact_at_tokens=args.compact_at_tokens,
+            stream_read_timeout_sec=args.stream_read_timeout,
+            max_output_tokens=args.max_output_tokens,
+            stream=not args.no_stream,
         )
     )
     print(json.dumps(rep, ensure_ascii=False, indent=2))

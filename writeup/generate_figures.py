@@ -13,7 +13,7 @@ Strictly grounded in real verified data:
   - `data/pi_opus_baseline_manifest.json` (official `pi-opus` 29-task rewards)
   - `data/dev_tasks_catalog.json` (official 29-task metadata & disciplines)
   - Published `ple-bench.com` 56-hidden-task leaderboard (verified 2026-12-03 in `SPEC.md`)
-  - Real local `PLE-Forge` live telemetry (`v2.4 -> v2.5 -> v2.6 -> v2.7 -> v2.8`, 4 disciplines)
+  - Real local `PLE-Forge` live telemetry (`v2.4 -> v2.5 -> v2.6 -> v2.7 -> v2.8 -> v2.9`, 4 disciplines)
 """
 
 from __future__ import annotations
@@ -163,11 +163,11 @@ def make_fig1_architecture() -> pathlib.Path:
         xs[1], y_top, w_card, h_top,
         "Stage 2: Solver Loop", "G=1 CONSTRAINTS FIRST",
         [
-            "• Append-only KV history\n  (95% cache discount)",
-            "• 6-way parallel tool batch\n  & /tmp/ batch scripts",
+            "• Append-only KV history\n  & <thought> history strip",
+            "• Dep-safe batching (6x RO\n  parallel, mutating in-order)",
             "• 2-stage view_image\n  (RGBA white-bg, crop)",
-            "• Hysteresis image prune\n  (trigger 8 -> keep 3)",
-            "• Early complete draft\n  at <=35% time budget",
+            "• Hysteresis image prune\n  (8->3) & keep_last=2 guard",
+            "• Consolidated /tmp/ draft\n  at Turn 3-5 (<=35% budget)",
         ],
         border_c="#1D4ED8", fill_c="#EFF6FF", header_c="#1E40AF", badge_c="#DBEAFE",
     )
@@ -179,7 +179,7 @@ def make_fig1_architecture() -> pathlib.Path:
             "• Blocks missing, 0-byte &\n  unmodified starter stubs",
             "• Auto-syncs double-prefix\n  mirrors; hints misplaced",
             "• Deep ZIP: .xlsx uncached\n  formulas, #REF!, NaN, TBD",
-            "• .docx XML, .dxf, .csv &\n  IFC4 geom/schema gate",
+            "• IFC4 dup-#id, dedup schema\n  & geom.create_shape 3D",
             "• Isolated .py scratch run\n  verifying sys.argv[1]",
         ],
         border_c="#B45309", fill_c="#FFFBEB", header_c="#B45309", badge_c="#FEF3C7",
@@ -247,12 +247,11 @@ def make_fig1_architecture() -> pathlib.Path:
     )
     ax.text(
         0.58, 0.50,
-        "• WebSocket Serve Bridge (0.0.0.0:$PORT, <=8 inflight ops)   "
-        "• Gemini 4 Thought-Signature Preservation (extra_content) & Claude Ephemeral Cache Breakpoints\n"
-        "• Server-Aware Retry-After / 502-503 Backoff   "
-        "• Parallel Streaming Slot Dedup & Mid-Stream Recovery   "
-        "• 3-Turn Tool-Failure Loop-Breaker   "
-        "• Zero Task-Specific Hardcoding",
+        "• WebSocket Serve Bridge (0.0.0.0:$PORT, kit/protocol.py verified)   "
+        "• Gemini 4 extra_content Preservation & Claude Cache Breakpoints\n"
+        "• Bounded SSE Stall Recovery (stream_read_timeout_sec) & Retry-After Backoff   "
+        "• Parallel Slot Dedup & 3-Turn Loop-Breaker   "
+        "• Zero Task Hardcoding",
         ha="left", va="center", fontsize=8.3, color="#334155", linespacing=1.35, zorder=3,
     )
 
@@ -389,9 +388,18 @@ def make_fig2_pareto_cost_score() -> pathlib.Path:
     m_v26_in = telem.get("mep_v26_gemma4_26b", {}).get("tokens", {}).get("input", 9679)
     lv_v27_cost = telem.get("lv_v27_gemma4_26b", {}).get("frozen_stage2_cost_usd_projection", {}).get("gemini-4-neon", 0.12351)
     lv_v28_cost = telem.get("lv_v28_gemma4_26b", {}).get("frozen_stage2_cost_usd_projection", {}).get("gemini-4-neon", 0.10040)
+    # Civil data-center-site-model v2.9 <thought> history strip ablation (5 calls vs 5 calls, gemma-4-26b-a4b-it)
+    live_dir = ROOT / "data" / "hf_meta" / "live_runs"
+    dc_pre_in = 73876
+    dc_v29_in = 31482
+    if (live_dir / "dc_site_gemma26b_v29" / "telemetry.json").is_file():
+        dc_pre_in = json.loads((live_dir / "dc_site_gemma26b_v29" / "telemetry.json").read_text(encoding="utf-8")).get("tokens", {}).get("input", 73876)
+    if (live_dir / "dc_site_gemma26b_v29_sse" / "telemetry.json").is_file():
+        dc_v29_in = json.loads((live_dir / "dc_site_gemma26b_v29_sse" / "telemetry.json").read_text(encoding="utf-8")).get("tokens", {}).get("input", 31482)
     cost_drop_pct = 100.0 * (m_v25_cost - m_v26_cost) / max(m_v25_cost, 1e-9)
     in_drop_pct = 100.0 * (m_v25_in - m_v26_in) / max(m_v25_in, 1)
     lv_drop_pct = 100.0 * (lv_v27_cost - lv_v28_cost) / max(lv_v27_cost, 1e-9)
+    dc_in_drop_pct = 100.0 * (dc_pre_in - dc_v29_in) / max(dc_pre_in, 1)
 
     # Split Panel B into top (KV Prefix Cache Hit Rate) and bottom (Cross-Discipline Cost & Token Drop)
     ax2.axis("off")
@@ -422,36 +430,45 @@ def make_fig2_pareto_cost_score() -> pathlib.Path:
     ax2_top.spines["right"].set_visible(False)
 
     # Bottom sub-chart: Live Cross-Discipline Cost & Token Reductions (normalized to prior version = 100%)
-    metrics_b = ["MEP Survey\nNeon USD\n(v2.5->v2.6)", "MEP Survey\nInput Tokens\n(v2.5->v2.6)", "LV Cable\nNeon USD\n(v2.7->v2.8)"]
-    base_norm = [100.0, 100.0, 100.0]
+    metrics_b = [
+        "MEP Neon USD\n(v2.5->v2.6)",
+        "MEP Input Tok\n(v2.5->v2.6)",
+        "LV Neon USD\n(v2.7->v2.8)",
+        "Civil Input Tok\n(v2.9 <thought>)",
+    ]
+    base_norm = [100.0, 100.0, 100.0, 100.0]
     new_norm = [
         100.0 * m_v26_cost / m_v25_cost,
         100.0 * m_v26_in / m_v25_in,
         100.0 * lv_v28_cost / lv_v27_cost,
+        100.0 * dc_v29_in / dc_pre_in,
     ]
 
     x_idx = np.arange(len(metrics_b))
-    w_bar = 0.34
+    w_bar = 0.35
     b1 = ax2_bot.bar(x_idx - w_bar / 2, base_norm, width=w_bar, color="#94A3B8", edgecolor="#1E293B",
                      linewidth=0.8, label="Prior Harness Version (100%)")
     b2 = ax2_bot.bar(x_idx + w_bar / 2, new_norm, width=w_bar, color="#059669", edgecolor="#1E293B",
-                     linewidth=0.8, label="Upgraded PLE-Forge (v2.6 / v2.8)")
+                     linewidth=0.8, label="Upgraded PLE-Forge (v2.6-v2.9)")
 
-    ax2_bot.text(b1[0].get_x() + w_bar / 2, 103, f"${m_v25_cost:.4f}", ha="center", va="bottom", fontsize=7.6, fontweight="bold")
-    ax2_bot.text(b2[0].get_x() + w_bar / 2, new_norm[0] + 3, f"${m_v26_cost:.4f}\n(-{cost_drop_pct:.1f}%)",
-                 ha="center", va="bottom", fontsize=7.6, fontweight="bold", color="#065F46")
-    ax2_bot.text(b1[1].get_x() + w_bar / 2, 103, f"{m_v25_in:,}", ha="center", va="bottom", fontsize=7.6, fontweight="bold")
-    ax2_bot.text(b2[1].get_x() + w_bar / 2, new_norm[1] + 3, f"{m_v26_in:,}\n(-{in_drop_pct:.1f}%)",
-                 ha="center", va="bottom", fontsize=7.6, fontweight="bold", color="#065F46")
-    ax2_bot.text(b1[2].get_x() + w_bar / 2, 103, f"${lv_v27_cost:.4f}", ha="center", va="bottom", fontsize=7.6, fontweight="bold")
-    ax2_bot.text(b2[2].get_x() + w_bar / 2, new_norm[2] + 3, f"${lv_v28_cost:.4f}\n(-{lv_drop_pct:.1f}%)",
-                 ha="center", va="bottom", fontsize=7.6, fontweight="bold", color="#065F46")
+    ax2_bot.text(b1[0].get_x() + w_bar / 2, 103, f"${m_v25_cost:.4f}", ha="center", va="bottom", fontsize=6.8, fontweight="bold")
+    ax2_bot.text(b2[0].get_x() + w_bar * 0.62, new_norm[0] + 3, f"${m_v26_cost:.4f}\n(-{cost_drop_pct:.1f}%)",
+                 ha="center", va="bottom", fontsize=6.6, fontweight="bold", color="#065F46")
+    ax2_bot.text(b1[1].get_x() + w_bar / 2, 103, f"{m_v25_in/1000:.1f}K", ha="center", va="bottom", fontsize=6.8, fontweight="bold")
+    ax2_bot.text(b2[1].get_x() + w_bar * 0.62, new_norm[1] + 3, f"{m_v26_in/1000:.1f}K\n(-{in_drop_pct:.1f}%)",
+                 ha="center", va="bottom", fontsize=6.6, fontweight="bold", color="#065F46")
+    ax2_bot.text(b1[2].get_x() + w_bar / 2, 103, f"${lv_v27_cost:.4f}", ha="center", va="bottom", fontsize=6.8, fontweight="bold")
+    ax2_bot.text(b2[2].get_x() + w_bar * 0.62, new_norm[2] + 3, f"${lv_v28_cost:.4f}\n(-{lv_drop_pct:.1f}%)",
+                 ha="center", va="bottom", fontsize=6.6, fontweight="bold", color="#065F46")
+    ax2_bot.text(b1[3].get_x() + w_bar / 2, 103, f"{dc_pre_in/1000:.1f}K", ha="center", va="bottom", fontsize=6.8, fontweight="bold")
+    ax2_bot.text(b2[3].get_x() + w_bar * 0.62, new_norm[3] + 3, f"{dc_v29_in/1000:.1f}K\n(-{dc_in_drop_pct:.1f}%)",
+                 ha="center", va="bottom", fontsize=6.6, fontweight="bold", color="#065F46")
 
     ax2_bot.set_xticks(x_idx)
-    ax2_bot.set_xticklabels(metrics_b, fontsize=8.3)
-    ax2_bot.set_ylim(0, 155)
+    ax2_bot.set_xticklabels(metrics_b, fontsize=7.8)
+    ax2_bot.set_ylim(0, 162)
     ax2_bot.set_ylabel("% of Prior Version")
-    ax2_bot.set_title("(B2) Live Cross-Discipline Cost & Token Ablations (Gemma-4)", fontsize=10.3)
+    ax2_bot.set_title("(B2) Live Cross-Discipline Cost & Token Ablations (Gemma-4)", fontsize=10.2)
     ax2_bot.grid(axis="y", linestyle="--", alpha=0.35)
     ax2_bot.spines["top"].set_visible(False)
     ax2_bot.spines["right"].set_visible(False)
