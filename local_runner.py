@@ -270,6 +270,38 @@ def _handle_request(
 
         if kind == "exec":
             cmd = str(msg["command"])
+            # Support `PLE_SYNC_PATHS=... python3 -c ...` cross-platform on Windows too!
+            if "PLE_SYNC_PATHS=" in cmd and "python3 -c" in cmd:
+                import shutil
+
+                m = cmd.split("PLE_SYNC_PATHS=", 1)[1].split(" python3 -c", 1)[0]
+                raw_paths = json.loads(json.loads(m))
+                synced = []
+                for orig in raw_paths:
+                    dst = _resolve_sandbox_path(
+                        orig, sandbox_dir, workdir, tmp_dir=tmp_dir, path_aliases=path_aliases
+                    )
+                    if dst.exists() and not dst.is_symlink() and dst.is_file() and dst.stat().st_size > 0:
+                        continue
+                    for cand in verifier.mirrored_double_prefix_candidates(orig):
+                        try:
+                            src = _resolve_sandbox_path(
+                                cand, sandbox_dir, workdir, tmp_dir=tmp_dir, path_aliases=path_aliases
+                            )
+                        except ValueError:
+                            continue
+                        if src.exists() and not src.is_symlink() and src.is_file() and src.stat().st_size > 0:
+                            dst.parent.mkdir(parents=True, exist_ok=True)
+                            shutil.copy2(src, dst)
+                            synced.append({"src": cand, "dst": orig, "bytes": dst.stat().st_size})
+                            break
+                return {
+                    "ok": True,
+                    "exit_code": 0,
+                    "output": json.dumps({"synced": synced}),
+                    "truncated": False,
+                    "timed_out": False,
+                }
             # Support `PLE_AUDIT_PATHS=... python3 -c ...` cross-platform on Windows too!
             if "PLE_AUDIT_PATHS=" in cmd and "python3 -c" in cmd:
                 # Extract paths and run verifier.audit_local_deliverables mapped to sandbox
@@ -368,15 +400,46 @@ def _handle_request(
                 files = []
                 eml_ledger = []
                 xlsx_sheets = []
+                dxf_index = []
                 hp = email.parser.HeaderParser()
+                fitz_mod = None
+                pypdf_mod = None
+                ezdxf_mod = None
+                try:
+                    import pymupdf as fitz_mod  # type: ignore
+                except Exception:
+                    try:
+                        import fitz as fitz_mod  # type: ignore
+                    except Exception:
+                        try:
+                            import pypdf as pypdf_mod  # type: ignore
+                        except Exception:
+                            pass
+                try:
+                    import ezdxf as ezdxf_mod  # type: ignore
+                except Exception:
+                    pass
+                pdf_checked = 0
                 for p in sorted(sandbox_dir.rglob("*")):
                     if not p.is_file() or "__pycache__" in p.parts or p.suffix == ".pyc":
                         continue
                     rel = p.relative_to(sandbox_dir).as_posix()
                     st = p.stat()
                     posix_p = f"{workdir.rstrip('/')}/{rel}"
-                    files.append({"path": posix_p, "size": st.st_size, "mtime": int(st.st_mtime)})
+                    entry: dict[str, Any] = {"path": posix_p, "size": st.st_size, "mtime": int(st.st_mtime)}
                     low_s = p.suffix.lower()
+                    if low_s == ".pdf" and pdf_checked < 40 and 0 < st.st_size <= 80 * 1024 * 1024:
+                        pdf_checked += 1
+                        try:
+                            if fitz_mod is not None:
+                                doc = fitz_mod.open(str(p))
+                                entry["pages"] = len(doc)
+                                doc.close()
+                            elif pypdf_mod is not None:
+                                entry["pages"] = len(pypdf_mod.PdfReader(str(p)).pages)
+                        except Exception:
+                            pass
+                    files.append(entry)
                     if low_s == ".eml" and len(eml_ledger) < 30 and st.st_size <= 10 * 1024 * 1024:
                         try:
                             with open(p, "r", encoding="utf-8", errors="replace") as fh:
@@ -409,6 +472,16 @@ def _handle_request(
                                         xlsx_sheets.append({"path": posix_p, "sheets": names[:25]})
                         except Exception:
                             pass
+                    elif low_s == ".dxf" and ezdxf_mod is not None and len(dxf_index) < 20 and 0 < st.st_size <= 15 * 1024 * 1024:
+                        try:
+                            ddoc = ezdxf_mod.readfile(str(p))
+                            msp = ddoc.modelspace()
+                            n_ent = len(msp)
+                            n_txt = sum(1 for e in msp if e.dxftype() in ("TEXT", "MTEXT"))
+                            layers = [l.dxf.name for l in ddoc.layers if l.dxf.name not in ("0", "Defpoints")][:12]
+                            dxf_index.append({"path": posix_p, "entities": n_ent, "texts": n_txt, "layers": layers})
+                        except Exception:
+                            pass
                 eml_ledger.sort(key=lambda e: (e["ts"] == 0.0, e["ts"], e["path"]))
                 avail_pkgs = [pkg for pkg in _PROBE_PKGS if importlib.util.find_spec(pkg) is not None]
                 return {
@@ -423,6 +496,7 @@ def _handle_request(
                             for e in eml_ledger
                         ],
                         "xlsx_sheets": xlsx_sheets,
+                        "dxf_index": dxf_index,
                         "python_packages": avail_pkgs,
                     }),
                     "truncated": False,

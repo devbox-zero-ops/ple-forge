@@ -13,7 +13,7 @@ Strictly grounded in real verified data:
   - `data/pi_opus_baseline_manifest.json` (official `pi-opus` 29-task rewards)
   - `data/dev_tasks_catalog.json` (official 29-task metadata & disciplines)
   - Published `ple-bench.com` 56-hidden-task leaderboard (verified 2026-12-03 in `SPEC.md`)
-  - Real local `PLE-Forge` live telemetry (`v2.4 -> v2.5 -> v2.6 -> v2.7`)
+  - Real local `PLE-Forge` live telemetry (`v2.4 -> v2.5 -> v2.6 -> v2.7 -> v2.8`, 4 disciplines)
 """
 
 from __future__ import annotations
@@ -150,10 +150,10 @@ def make_fig1_architecture() -> pathlib.Path:
         xs[0], y_top, w_card, h_top,
         "Stage 1: Discovery", "0 LLM TOKENS · PRE-TURN 1",
         [
-            "• Realpath symlink dedup\n  & common-root compaction",
+            "• Realpath symlink dedup\n  & CWD != root guard",
             "• Verbatim task.md dedup\n  (saves Turn-1 re-reads)",
             "• .eml chronological header\n  ledger (Date/From/Subj)",
-            "• .xlsx worksheet index &\n  installed-solver inventory",
+            "• .xlsx sheets, .dxf layers\n  & PDF page-count scan",
             "• DeliverableContract +\n  dual-mode MCP Hub",
         ],
         border_c="#0F766E", fill_c="#F0FDFA", header_c="#0F766E", badge_c="#CCFBF1",
@@ -177,9 +177,9 @@ def make_fig1_architecture() -> pathlib.Path:
         "Stage 3: Pre-Finish Gate", "0 LLM TOKENS · INTERCEPT",
         [
             "• Blocks missing, 0-byte &\n  unmodified starter stubs",
-            "• Detects misplaced/mirror\n  deliverable paths",
+            "• Auto-syncs double-prefix\n  mirrors; hints misplaced",
             "• Deep ZIP: .xlsx uncached\n  formulas, #REF!, NaN, TBD",
-            "• .docx XML, .dxf audit,\n  .csv ragged, .ifc EXPRESS",
+            "• .docx XML, .dxf, .csv &\n  IFC4 geom/schema gate",
             "• Isolated .py scratch run\n  verifying sys.argv[1]",
         ],
         border_c="#B45309", fill_c="#FFFBEB", header_c="#B45309", badge_c="#FEF3C7",
@@ -189,7 +189,7 @@ def make_fig1_architecture() -> pathlib.Path:
         xs[3], y_top, w_card, h_top,
         "Stage 4: Cold Verifier", "FRESH CONTEXT · READ-ONLY",
         [
-            "• Short-circuits directly to\n  repair if Stage 3 FAILS",
+            "• Zero-waste phase handoff\n  & Stage 3 short-circuit",
             "• Cold Principal Engineer\n  (view_image + RO MCP)",
             "• Blocks mutating MCP via\n  MUTATING_MCP_RE",
             "• Recomputes G=1 limits,\n  clashes & superseded revs",
@@ -387,10 +387,13 @@ def make_fig2_pareto_cost_score() -> pathlib.Path:
     m_v26_cost = telem.get("mep_v26_gemma4_26b", {}).get("frozen_stage2_cost_usd_projection", {}).get("gemini-4-neon", 0.04540)
     m_v25_in = telem.get("mep_v25_gemma4_26b", {}).get("tokens", {}).get("input", 43350)
     m_v26_in = telem.get("mep_v26_gemma4_26b", {}).get("tokens", {}).get("input", 9679)
+    lv_v27_cost = telem.get("lv_v27_gemma4_26b", {}).get("frozen_stage2_cost_usd_projection", {}).get("gemini-4-neon", 0.12351)
+    lv_v28_cost = telem.get("lv_v28_gemma4_26b", {}).get("frozen_stage2_cost_usd_projection", {}).get("gemini-4-neon", 0.10040)
     cost_drop_pct = 100.0 * (m_v25_cost - m_v26_cost) / max(m_v25_cost, 1e-9)
     in_drop_pct = 100.0 * (m_v25_in - m_v26_in) / max(m_v25_in, 1)
+    lv_drop_pct = 100.0 * (lv_v27_cost - lv_v28_cost) / max(lv_v27_cost, 1e-9)
 
-    # Split Panel B into top (KV Prefix Cache Hit Rate) and bottom (MEP Cost & Input Token Drop)
+    # Split Panel B into top (KV Prefix Cache Hit Rate) and bottom (Cross-Discipline Cost & Token Drop)
     ax2.axis("off")
     pos = ax2.get_position()
     ax2_top = fig.add_axes([pos.x0, pos.y0 + pos.height * 0.54, pos.width, pos.height * 0.44])
@@ -418,37 +421,41 @@ def make_fig2_pareto_cost_score() -> pathlib.Path:
     ax2_top.spines["top"].set_visible(False)
     ax2_top.spines["right"].set_visible(False)
 
-    # Bottom sub-chart: MEP Routing v2.5 -> v2.6 Cost & Input Token Reduction (normalized & exact)
-    metrics_b = ["Proj. Neon Cost\n(USD / Survey)", "Prompt Input Tokens\n(×1,000)"]
-    v25_vals = [m_v25_cost, m_v25_in / 1000.0]
-    v26_vals = [m_v26_cost, m_v26_in / 1000.0]
-    # Normalize to v2.5 = 100% so both sit cleanly on one bar axis with exact value labels!
-    v25_norm = [100.0, 100.0]
-    v26_norm = [100.0 * m_v26_cost / m_v25_cost, 100.0 * m_v26_in / m_v25_in]
+    # Bottom sub-chart: Live Cross-Discipline Cost & Token Reductions (normalized to prior version = 100%)
+    metrics_b = ["MEP Survey\nNeon USD\n(v2.5->v2.6)", "MEP Survey\nInput Tokens\n(v2.5->v2.6)", "LV Cable\nNeon USD\n(v2.7->v2.8)"]
+    base_norm = [100.0, 100.0, 100.0]
+    new_norm = [
+        100.0 * m_v26_cost / m_v25_cost,
+        100.0 * m_v26_in / m_v25_in,
+        100.0 * lv_v28_cost / lv_v27_cost,
+    ]
 
     x_idx = np.arange(len(metrics_b))
-    w_bar = 0.32
-    b1 = ax2_bot.bar(x_idx - w_bar / 2, v25_norm, width=w_bar, color="#94A3B8", edgecolor="#1E293B",
-                     linewidth=0.8, label="PLE-Forge v2.5 (1 sheet/turn)")
-    b2 = ax2_bot.bar(x_idx + w_bar / 2, v26_norm, width=w_bar, color="#059669", edgecolor="#1E293B",
-                     linewidth=0.8, label="PLE-Forge v2.6 (parallel 6-sheet + hysteresis)")
+    w_bar = 0.34
+    b1 = ax2_bot.bar(x_idx - w_bar / 2, base_norm, width=w_bar, color="#94A3B8", edgecolor="#1E293B",
+                     linewidth=0.8, label="Prior Harness Version (100%)")
+    b2 = ax2_bot.bar(x_idx + w_bar / 2, new_norm, width=w_bar, color="#059669", edgecolor="#1E293B",
+                     linewidth=0.8, label="Upgraded PLE-Forge (v2.6 / v2.8)")
 
-    ax2_bot.text(b1[0].get_x() + w_bar / 2, 103, f"${m_v25_cost:.4f}", ha="center", va="bottom", fontsize=8.2, fontweight="bold")
-    ax2_bot.text(b2[0].get_x() + w_bar / 2, v26_norm[0] + 3, f"${m_v26_cost:.4f}\n(-{cost_drop_pct:.1f}%)",
-                 ha="center", va="bottom", fontsize=8.2, fontweight="bold", color="#065F46")
-    ax2_bot.text(b1[1].get_x() + w_bar / 2, 103, f"{m_v25_in:,}", ha="center", va="bottom", fontsize=8.2, fontweight="bold")
-    ax2_bot.text(b2[1].get_x() + w_bar / 2, v26_norm[1] + 3, f"{m_v26_in:,}\n(-{in_drop_pct:.1f}%)",
-                 ha="center", va="bottom", fontsize=8.2, fontweight="bold", color="#065F46")
+    ax2_bot.text(b1[0].get_x() + w_bar / 2, 103, f"${m_v25_cost:.4f}", ha="center", va="bottom", fontsize=7.6, fontweight="bold")
+    ax2_bot.text(b2[0].get_x() + w_bar / 2, new_norm[0] + 3, f"${m_v26_cost:.4f}\n(-{cost_drop_pct:.1f}%)",
+                 ha="center", va="bottom", fontsize=7.6, fontweight="bold", color="#065F46")
+    ax2_bot.text(b1[1].get_x() + w_bar / 2, 103, f"{m_v25_in:,}", ha="center", va="bottom", fontsize=7.6, fontweight="bold")
+    ax2_bot.text(b2[1].get_x() + w_bar / 2, new_norm[1] + 3, f"{m_v26_in:,}\n(-{in_drop_pct:.1f}%)",
+                 ha="center", va="bottom", fontsize=7.6, fontweight="bold", color="#065F46")
+    ax2_bot.text(b1[2].get_x() + w_bar / 2, 103, f"${lv_v27_cost:.4f}", ha="center", va="bottom", fontsize=7.6, fontweight="bold")
+    ax2_bot.text(b2[2].get_x() + w_bar / 2, new_norm[2] + 3, f"${lv_v28_cost:.4f}\n(-{lv_drop_pct:.1f}%)",
+                 ha="center", va="bottom", fontsize=7.6, fontweight="bold", color="#065F46")
 
     ax2_bot.set_xticks(x_idx)
-    ax2_bot.set_xticklabels(metrics_b, fontsize=9.0)
-    ax2_bot.set_ylim(0, 152)
-    ax2_bot.set_ylabel("% of v2.5 Baseline")
-    ax2_bot.set_title("(B2) Live MEP Survey Efficiency (gemma-4-26b-a4b-it)", fontsize=10.5)
+    ax2_bot.set_xticklabels(metrics_b, fontsize=8.3)
+    ax2_bot.set_ylim(0, 155)
+    ax2_bot.set_ylabel("% of Prior Version")
+    ax2_bot.set_title("(B2) Live Cross-Discipline Cost & Token Ablations (Gemma-4)", fontsize=10.3)
     ax2_bot.grid(axis="y", linestyle="--", alpha=0.35)
     ax2_bot.spines["top"].set_visible(False)
     ax2_bot.spines["right"].set_visible(False)
-    ax2_bot.legend(loc="upper right", frameon=True, facecolor="white", edgecolor="#CBD5E1", fontsize=7.6)
+    ax2_bot.legend(loc="upper right", frameon=True, facecolor="white", edgecolor="#CBD5E1", fontsize=7.4)
 
     out_path = OUT_DIR / "fig2_pareto_cost_score.png"
     fig.savefig(out_path, dpi=300, bbox_inches="tight", pad_inches=0.18)

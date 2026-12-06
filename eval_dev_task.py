@@ -186,6 +186,7 @@ async def run_dev_task(
                     dst.parent.mkdir(parents=True, exist_ok=True)
                     shutil.copy2(p, dst)
 
+        contract = verifier.extract_deliverable_contract(instruction, session_workdir)
         report = {
             "task_id": task_dir.name,
             "provider": provider,
@@ -193,6 +194,10 @@ async def run_dev_task(
             "mount_root": mount_root,
             "dockerfile_workdir": workdir,
             "path_aliases": path_aliases,
+            "deliverable_contract": {
+                "required_files": list(contract.required_files),
+                "optional_files": list(contract.optional_files),
+            },
             "elapsed_sec": elapsed,
             "error_message": sim.error_message,
             "llm_calls": len(sim.usage_events),

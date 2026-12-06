@@ -1836,16 +1836,16 @@ def test_v27_zero_token_eml_ledger_xlsx_sheets_and_cwd_guard(tmp_path: pathlib.P
 
 
 def test_v27_misplaced_mirrored_deliverable_recovery_hint(tmp_path: pathlib.Path) -> None:
-    """Regression test (v2.7): pre-finish gate surfaces exact misplaced/mirrored path when required file is missing."""
-    # Agent accidentally writes to /filesystem/filesystem/proj/output/submission.zip instead of /filesystem/proj/output/submission.zip
-    mirrored = tmp_path / "filesystem" / "proj_a" / "output" / "submission.zip"
-    mirrored.parent.mkdir(parents=True)
-    with zipfile.ZipFile(mirrored, "w") as zf:
+    """Regression test (v2.7): pre-finish gate surfaces exact misplaced path when required file is in another folder."""
+    # Agent writes submission.zip to an unrelated drafts folder instead of /filesystem/proj_a/output/submission.zip
+    misplaced = tmp_path / "drafts" / "submission.zip"
+    misplaced.parent.mkdir(parents=True)
+    with zipfile.ZipFile(misplaced, "w") as zf:
         zf.writestr("report.md", "# Report\nVerified.\n")
 
     llm = ScriptedLLM(
         [
-            # Turn 1: tries to stop while submission.zip sits at mirrored path -> blocked with recovery hint!
+            # Turn 1: tries to stop while submission.zip sits in drafts/ -> blocked with recovery hint!
             harness_v1.ModelReply(
                 message={"role": "assistant", "content": "Submitted submission.zip."},
                 finish_reason="stop",
@@ -1865,7 +1865,7 @@ def test_v27_misplaced_mirrored_deliverable_recovery_hint(tmp_path: pathlib.Path
                                 "name": "bash",
                                 "arguments": json.dumps(
                                     {
-                                        "command": "mkdir -p /filesystem/proj_a/output && cp /filesystem/filesystem/proj_a/output/submission.zip /filesystem/proj_a/output/submission.zip"
+                                        "command": "mkdir -p /filesystem/proj_a/output && cp /filesystem/drafts/submission.zip /filesystem/proj_a/output/submission.zip"
                                     }
                                 ),
                             },
@@ -1903,7 +1903,7 @@ def test_v27_misplaced_mirrored_deliverable_recovery_hint(tmp_path: pathlib.Path
     assert (tmp_path / "proj_a" / "output" / "submission.zip").is_file()
     turn2_user_texts = [str(m.get("content", "")) for m in llm.seen_messages[1] if m.get("role") == "user"]
     assert any(
-        "found same-name file at /filesystem/filesystem/proj_a/output/submission.zip" in t
+        "found same-name file at /filesystem/drafts/submission.zip" in t
         for t in turn2_user_texts
     ), turn2_user_texts
 
@@ -1969,6 +1969,224 @@ def test_v27_prefinish_audit_forwards_zip_members_to_verifier(tmp_path: pathlib.
     assert "zip_members=" in verifier_prompt
     assert "wire_schedule.csv" in verifier_prompt
     assert "design_basis.md" in verifier_prompt
+
+
+def test_v28_double_prefix_mirror_auto_sync(tmp_path: pathlib.Path) -> None:
+    """Regression test (v2.8): exact double-prefix mirror (/filesystem/filesystem/...) auto-syncs at 0 LLM tokens."""
+    assert verifier.mirrored_double_prefix_candidates("/filesystem/proj_a/output/submission.zip") == [
+        "/filesystem/filesystem/proj_a/output/submission.zip",
+        "/filesystem/proj_a/filesystem/proj_a/output/submission.zip",
+    ]
+    mirrored = tmp_path / "filesystem" / "proj_a" / "output" / "submission.zip"
+    mirrored.parent.mkdir(parents=True)
+    with zipfile.ZipFile(mirrored, "w") as zf:
+        zf.writestr("report.md", "# Report\nSynced automatically.\n")
+
+    llm = ScriptedLLM(
+        [
+            harness_v1.ModelReply(
+                message={"role": "assistant", "content": "Completed deliverable package."},
+                finish_reason="stop",
+                input_tokens=300,
+                output_tokens=20,
+            ),
+        ]
+    )
+    sim = asyncio.run(
+        local_runner.run_local_protocol_session(
+            instruction="You are working in `/filesystem/proj_a`. Write your deliverable to `/filesystem/proj_a/output/submission.zip`.",
+            sandbox_dir=tmp_path,
+            workdir="/filesystem",
+            llm_client=llm,
+            config=harness_v1.HarnessConfig(
+                model_name="gemini-4-neon",
+                enable_workspace_probe=False,
+                enable_prefinish_gate=True,
+                max_verify_rounds=0,
+            ),
+        )
+    )
+    assert sim.error_message is None
+    canonical = tmp_path / "proj_a" / "output" / "submission.zip"
+    assert canonical.is_file()
+    assert canonical.read_bytes() == mirrored.read_bytes()
+    assert len(llm.seen_messages) == 1  # Zero extra LLM repair turns spent!
+    assert any("mirror auto-sync" in log for log in sim.logs)
+
+
+def test_v28_ifc4_empty_site_blocked_and_identity_placement_passes(tmp_path: pathlib.Path) -> None:
+    """Regression test (v2.8): empty IfcSite-only shell fails; valid IFC4 extruded solid with identity placement passes."""
+    ifcopenshell = pytest.importorskip("ifcopenshell")
+
+    # 1. Empty site-only starter IFC (has IfcProject + IfcSite, 0 geometry/elements) MUST fail!
+    empty_site = tmp_path / "empty_site.ifc"
+    m0 = ifcopenshell.file(schema="IFC4")
+    proj0 = m0.createIfcProject(ifcopenshell.guid.new(), None, "EmptySiteProj")
+    site0 = m0.createIfcSite(ifcopenshell.guid.new(), None, "SITE")
+    m0.createIfcRelAggregates(ifcopenshell.guid.new(), None, None, None, proj0, [site0])
+    m0.write(str(empty_site))
+    f0 = verifier.audit_local_file(empty_site)
+    assert not f0.ok
+    assert any("spatial container" in e for e in f0.errors)
+
+    # 2. Valid IFC4 building with extruded solid geometry and identity placement ($) MUST pass!
+    #    (Schema check passes cleanly; optional EXPRESS WR1 surfaces as non-blocking advisory warning.)
+    valid_step = tmp_path / "valid_identity.ifc"
+    m1 = ifcopenshell.file(schema="IFC4")
+    u_len = m1.createIfcSIUnit(None, "LENGTHUNIT", None, "METRE")
+    units = m1.createIfcUnitAssignment([u_len])
+    origin = m1.createIfcCartesianPoint((0.0, 0.0, 0.0))
+    z_dir = m1.createIfcDirection((0.0, 0.0, 1.0))
+    x_dir = m1.createIfcDirection((1.0, 0.0, 0.0))
+    ctx = m1.createIfcGeometricRepresentationContext(
+        None, "Model", 3, 1e-5, m1.createIfcAxis2Placement3D(origin, z_dir, x_dir)
+    )
+    proj1 = m1.createIfcProject(ifcopenshell.guid.new(), None, "SiteProj", None, None, None, None, [ctx], units)
+    site1 = m1.createIfcSite(ifcopenshell.guid.new(), None, "SITE")
+    m1.createIfcRelAggregates(ifcopenshell.guid.new(), None, None, None, proj1, [site1])
+    pts = [m1.createIfcCartesianPoint(xy) for xy in ((0.0, 0.0), (10.0, 0.0), (10.0, 10.0), (0.0, 10.0), (0.0, 0.0))]
+    prof = m1.createIfcArbitraryClosedProfileDef("AREA", None, m1.createIfcPolyline(pts))
+    solid = m1.createIfcExtrudedAreaSolid(prof, m1.createIfcAxis2Placement3D(origin, z_dir, x_dir), z_dir, 8.0)
+    srep = m1.createIfcShapeRepresentation(ctx, "Body", "SweptSolid", [solid])
+    prep = m1.createIfcProductDefinitionShape(None, None, [srep])
+    bldg = m1.createIfcBuilding(ifcopenshell.guid.new(), None, "B1", None, None, None, prep)
+    m1.createIfcRelAggregates(ifcopenshell.guid.new(), None, None, None, site1, [bldg])
+    m1.write(str(valid_step))
+    f1 = verifier.audit_local_file(valid_step)
+    assert f1.ok, f"Unexpected errors on valid identity-placement IFC4: {f1.errors}"
+    assert f1.details["shape_representations"] == 1
+    assert f1.details["ifc_buildings"] == 1
+
+
+def test_v28_zero_token_pdf_page_counts_and_dxf_layer_index(tmp_path: pathlib.Path) -> None:
+    """Regression test (v2.8): Stage 1 probe annotates PDF page counts and emits a CAD .dxf layer/entity index."""
+    ezdxf = pytest.importorskip("ezdxf")
+    fitz = pytest.importorskip("fitz")
+
+    proj = tmp_path / "elec_pkg"
+    (proj / "criteria").mkdir(parents=True)
+    (proj / "drawings").mkdir(parents=True)
+
+    # Create a 3-page PDF
+    pdf_p = proj / "criteria" / "design_standard.pdf"
+    doc = fitz.open()
+    for i in range(3):
+        pg = doc.new_page()
+        pg.insert_text((72, 72), f"Page {i + 1} criteria")
+    doc.save(str(pdf_p))
+    doc.close()
+
+    # Create a DXF with custom layers and text entities
+    dxf_p = proj / "drawings" / "E-601_one_line.dxf"
+    ddoc = ezdxf.new("R2010")
+    ddoc.layers.add("E-FEEDERS")
+    ddoc.layers.add("E-NOTES")
+    msp = ddoc.modelspace()
+    msp.add_line((0, 0), (100, 0), dxfattribs={"layer": "E-FEEDERS"})
+    msp.add_text("MAIN 480V BUS", dxfattribs={"layer": "E-NOTES"}).set_placement((10, 10))
+    ddoc.saveas(str(dxf_p))
+
+    llm = ScriptedLLM(
+        [
+            harness_v1.ModelReply(
+                message={"role": "assistant", "content": "Surveyed workspace."},
+                finish_reason="stop",
+                input_tokens=200,
+                output_tokens=15,
+            )
+        ]
+    )
+    sim = asyncio.run(
+        local_runner.run_local_protocol_session(
+            instruction="Inspect the project files.",
+            sandbox_dir=tmp_path,
+            workdir="/filesystem",
+            llm_client=llm,
+            config=harness_v1.HarnessConfig(
+                model_name="gemini-4-neon",
+                enable_workspace_probe=True,
+                enable_prefinish_gate=False,
+                max_verify_rounds=0,
+            ),
+        )
+    )
+    assert sim.error_message is None
+    user_msg = llm.seen_messages[0][1]["content"]
+    assert ", 3p)" in user_msg, user_msg
+    assert "CAD Drawing Index" in user_msg, user_msg
+    assert "`E-FEEDERS`" in user_msg and "`E-NOTES`" in user_msg, user_msg
+    assert "2 entities, 1 text" in user_msg, user_msg
+
+
+def test_v28_phase_boundary_handoff_avoids_wasted_wrapup_and_stranding(tmp_path: pathlib.Path) -> None:
+    """Regression test (v2.8): hitting verify_reserve hands directly to Stage 4 repair with 0 wasted intermediate wrap-up calls."""
+    class BoundaryLLM:
+        def __init__(self) -> None:
+            self.calls: list[tuple[str, int]] = []
+            self.turn = 0
+
+        async def chat(
+            self,
+            messages: list[dict[str, Any]],
+            tools: list[dict[str, Any]],
+            tool_choice: str = "auto",
+        ) -> harness_v1.ModelReply:
+            self.calls.append((tool_choice, len(messages)))
+            self.turn += 1
+            if self.turn == 1:
+                # Simulate hitting the Stage 2 verify_reserve phase boundary
+                raise asyncio.TimeoutError()
+            if self.turn == 2:
+                # Stage 4 deterministic audit failed (missing output/report.json) and routed straight to solver repair!
+                return harness_v1.ModelReply(
+                    message={
+                        "role": "assistant",
+                        "content": None,
+                        "tool_calls": [
+                            {
+                                "id": "tc_repair",
+                                "type": "function",
+                                "function": {
+                                    "name": "write_file",
+                                    "arguments": json.dumps(
+                                        {"path": "/app/output/report.json", "content": '{"repaired": true}'}
+                                    ),
+                                },
+                            }
+                        ],
+                    },
+                    finish_reason="tool_calls",
+                    input_tokens=300,
+                    output_tokens=30,
+                )
+            return harness_v1.ModelReply(
+                message={"role": "assistant", "content": "Wrote /app/output/report.json cleanly during repair."},
+                finish_reason="stop",
+                input_tokens=350,
+                output_tokens=20,
+            )
+
+    b_llm = BoundaryLLM()
+    sim = asyncio.run(
+        local_runner.run_local_protocol_session(
+            instruction="Produce /app/output/report.json.",
+            sandbox_dir=tmp_path,
+            llm_client=b_llm,
+            config=harness_v1.HarnessConfig(
+                model_name="gemini-4-neon",
+                enable_workspace_probe=False,
+                enable_prefinish_gate=True,
+                max_verify_rounds=1,
+            ),
+            agent_timeout_sec=300,
+        )
+    )
+    assert sim.error_message is None
+    assert (tmp_path / "output" / "report.json").is_file()
+    assert any("routing directly to solver repair" in log for log in sim.logs)
+    # Zero intermediate tool_choice="none" wrap-up call wasted between Stage 2 and Stage 4!
+    assert all(tc == "auto" for tc, _ in b_llm.calls), b_llm.calls
+    assert "repaired" in (tmp_path / "output" / "report.json").read_text(encoding="utf-8")
 
 
 

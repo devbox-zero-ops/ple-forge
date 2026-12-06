@@ -561,12 +561,26 @@ def _check_ifc(path: pathlib.Path, finding: ArtifactFinding) -> None:
             finding.errors.append("ifc contains fewer than 5 entities")
         projects = list(model.by_type("IfcProject"))
         products = list(model.by_type("IfcProduct"))
+        buildings = list(model.by_type("IfcBuilding"))
+        elements = list(model.by_type("IfcElement"))
+        shape_reps = list(model.by_type("IfcShapeRepresentation"))
         finding.details["ifc_projects"] = len(projects)
         finding.details["ifc_products"] = len(products)
+        finding.details["ifc_buildings"] = len(buildings)
+        finding.details["ifc_elements"] = len(elements)
+        finding.details["shape_representations"] = len(shape_reps)
         if not projects:
             finding.errors.append("ifc missing IfcProject spatial root")
         if not products:
             finding.errors.append("ifc contains 0 IfcProduct entities")
+        elif not shape_reps and not elements:
+            finding.errors.append(
+                "ifc contains spatial container(s) only (0 IfcShapeRepresentation and 0 IfcElement geometric content)"
+            )
+        elif buildings and not shape_reps:
+            finding.errors.append(
+                f"ifc contains {len(buildings)} IfcBuilding(s) but 0 IfcShapeRepresentation geometry"
+            )
         bad_pts = 0
         for pt in model.by_type("IfcCartesianPoint"):
             coords = getattr(pt, "Coordinates", None) or ()
@@ -577,13 +591,23 @@ def _check_ifc(path: pathlib.Path, finding: ArtifactFinding) -> None:
         try:
             import ifcopenshell.validate  # type: ignore
 
-            v_log = ifcopenshell.validate.json_logger()
-            ifcopenshell.validate.validate(model, v_log, express_rules=True)
-            if v_log.statements:
-                sample = [str(s.get("message", s))[:160] for s in v_log.statements[:5]]
+            # Hard gate: strict IFC schema/type/attribute conformance (0 false positives on valid identity-placement IFC4).
+            v_schema = ifcopenshell.validate.json_logger()
+            ifcopenshell.validate.validate(model, v_schema, express_rules=False)
+            if v_schema.statements:
+                sample = [str(s.get("message", s))[:160] for s in v_schema.statements[:5]]
                 finding.errors.append(
-                    f"ifc EXPRESS/schema validation failed ({len(v_log.statements)} violations): {'; '.join(sample)}"
+                    f"ifc schema validation failed ({len(v_schema.statements)} violations): {'; '.join(sample)}"
                 )
+            else:
+                # Advisory: EXPRESS WHERE-rules (e.g. optional ObjectPlacement WR1) surfaced as warnings, never hard-blocking valid STEP solids.
+                v_expr = ifcopenshell.validate.json_logger()
+                ifcopenshell.validate.validate(model, v_expr, express_rules=True)
+                if v_expr.statements:
+                    sample = [str(s.get("message", s))[:140] for s in v_expr.statements[:3]]
+                    finding.warnings.append(
+                        f"ifc EXPRESS WHERE-rule advisory ({len(v_expr.statements)}): {'; '.join(sample)}"
+                    )
         except ImportError:
             pass
     except ImportError:
@@ -879,12 +903,41 @@ def audit_local_deliverables(
     return AuditReport(passed=passed, findings=findings)
 
 
+def mirrored_double_prefix_candidates(canonical_posix: str) -> list[str]:
+    """Returns deterministic double-prefix mirrored path candidates for a canonical POSIX path.
+
+    Example: `/filesystem/proj/output/submission.zip` ->
+      [`/filesystem/filesystem/proj/output/submission.zip`]
+    Example: `/app/files/proj/submission/model.ifc` ->
+      [`/app/files/app/files/proj/submission/model.ifc`, `/app/app/files/proj/submission/model.ifc`]
+    Strictly general-purpose: never guesses arbitrary directories.
+    """
+    norm = posixpath.normpath(canonical_posix or "")
+    if not norm.startswith("/") or norm == "/":
+        return []
+    parts = [p for p in norm.split("/") if p]
+    if len(parts) < 2:
+        return []
+    cands: list[str] = []
+    # 1-segment repeat: /top/rest -> /top/top/rest
+    c1 = "/" + "/".join([parts[0], parts[0]] + parts[1:])
+    if c1 != norm:
+        cands.append(c1)
+    # 2-segment repeat: /a/b/rest -> /a/b/a/b/rest
+    if len(parts) >= 3:
+        c2 = "/" + "/".join(parts[:2] + parts[:2] + parts[2:])
+        if c2 != norm and c2 not in cands:
+            cands.append(c2)
+    return cands
+
+
 def build_container_probe_script(workdir: str) -> str:
     """Returns a compact bash+python one-shot probe run inside the task container.
 
-    Collects file inventory (paths, sizes, mtimes), chronological `.eml` header
-    ledger (Date/From/Subject), multi-sheet `.xlsx` worksheet names, and available
-    engineering solvers without spending any LLM tokens.
+    Collects file inventory (paths, sizes, mtimes, PDF page counts), chronological
+    `.eml` header ledger (Date/From/Subject), multi-sheet `.xlsx` worksheet names,
+    `.dxf` drawing layer/entity index, and available engineering solvers without
+    spending any LLM tokens.
     """
     py_code = r"""
 import email.parser, email.utils, importlib, json, os, pathlib, xml.etree.ElementTree as ET, zipfile
@@ -917,6 +970,37 @@ for root in roots:
                 pass
         if len(files) >= 300:
             break
+
+# Zero-token PDF page counts so agents avoid blindly dumping 100+ page standards to stdout
+pdf_checked = 0
+fitz_mod = None
+pypdf_mod = None
+try:
+    import pymupdf as fitz_mod
+except Exception:
+    try:
+        import fitz as fitz_mod
+    except Exception:
+        try:
+            import pypdf as pypdf_mod
+        except Exception:
+            pass
+if fitz_mod is not None or pypdf_mod is not None:
+    for f in files:
+        if pdf_checked >= 40:
+            break
+        fp = f["path"]
+        if fp.lower().endswith(".pdf") and 0 < f["size"] <= 80 * 1024 * 1024:
+            pdf_checked += 1
+            try:
+                if fitz_mod is not None:
+                    doc = fitz_mod.open(fp)
+                    f["pages"] = len(doc)
+                    doc.close()
+                else:
+                    f["pages"] = len(pypdf_mod.PdfReader(fp).pages)
+            except Exception:
+                pass
 
 eml_ledger = []
 hp = email.parser.HeaderParser()
@@ -961,6 +1045,27 @@ for f in files:
         except Exception:
             pass
 
+dxf_index = []
+try:
+    import ezdxf as _ezdxf
+except Exception:
+    _ezdxf = None
+if _ezdxf is not None:
+    for f in files:
+        if len(dxf_index) >= 20:
+            break
+        fp = f["path"]
+        if fp.lower().endswith(".dxf") and 0 < f["size"] <= 15 * 1024 * 1024:
+            try:
+                ddoc = _ezdxf.readfile(fp)
+                msp = ddoc.modelspace()
+                n_ent = len(msp)
+                n_txt = sum(1 for e in msp if e.dxftype() in ("TEXT", "MTEXT"))
+                layers = [l.dxf.name for l in ddoc.layers if l.dxf.name not in ("0", "Defpoints")][:12]
+                dxf_index.append({"path": fp, "entities": n_ent, "texts": n_txt, "layers": layers})
+            except Exception:
+                pass
+
 pkgs = ["numpy", "scipy", "sympy", "pandas", "openpyxl", "docx", "ifcopenshell", "ezdxf", "shapely", "trimesh", "fitz", "pdfplumber", "pypdf", "pulp", "ortools", "z3", "matplotlib", "reportlab"]
 avail = []
 for p in pkgs:
@@ -976,6 +1081,7 @@ print(json.dumps({
     "files": files[:180],
     "eml_ledger": [{"path": e["path"], "date": e["date"], "from": e["from"], "subject": e["subject"]} for e in eml_ledger],
     "xlsx_sheets": xlsx_sheets,
+    "dxf_index": dxf_index,
     "python_packages": avail,
 }, ensure_ascii=False))
 """.strip()
@@ -1125,7 +1231,7 @@ def audit_docx_bytes(raw_bytes, label, errors):
     except Exception as exc:
         errors.append(f"{label}: docx XML error {exc}")
 
-def audit_ifc_file(fp, label, errors, details=None):
+def audit_ifc_file(fp, label, errors, details=None, warnings=None):
     head = pathlib.Path(fp).read_bytes()[:256].decode("utf-8", errors="replace")
     if "ISO-10303-21" not in head:
         errors.append(f"{label}: missing ISO-10303-21 header")
@@ -1133,12 +1239,22 @@ def audit_ifc_file(fp, label, errors, details=None):
     try:
         import ifcopenshell
         m = ifcopenshell.open(str(fp))
+        prods = list(m.by_type("IfcProduct"))
+        bldgs = list(m.by_type("IfcBuilding"))
+        elems = list(m.by_type("IfcElement"))
+        reps = list(m.by_type("IfcShapeRepresentation"))
         if details is not None:
             details["entities"] = len(list(m))
+            details["ifc_buildings"] = len(bldgs)
+            details["shape_representations"] = len(reps)
         if not list(m.by_type("IfcProject")):
             errors.append(f"{label}: ifc missing IfcProject spatial root")
-        if not list(m.by_type("IfcProduct")):
+        if not prods:
             errors.append(f"{label}: ifc has 0 IfcProduct entities")
+        elif not reps and not elems:
+            errors.append(f"{label}: ifc has spatial container(s) only (0 IfcShapeRepresentation and 0 IfcElement)")
+        elif bldgs and not reps:
+            errors.append(f"{label}: ifc has {len(bldgs)} IfcBuilding(s) but 0 IfcShapeRepresentation geometry")
         bad_pts = sum(
             1 for pt in m.by_type("IfcCartesianPoint")
             if any(isinstance(v, float) and not math.isfinite(v) for v in (getattr(pt, "Coordinates", None) or ()))
@@ -1147,11 +1263,17 @@ def audit_ifc_file(fp, label, errors, details=None):
             errors.append(f"{label}: ifc has {bad_pts} IfcCartesianPoint(s) with NaN/Inf coordinates")
         try:
             import ifcopenshell.validate
-            vlog = ifcopenshell.validate.json_logger()
-            ifcopenshell.validate.validate(m, vlog, express_rules=True)
-            if vlog.statements:
-                sample = [str(s.get("message", s))[:140] for s in vlog.statements[:5]]
-                errors.append(f"{label}: ifc EXPRESS violations ({len(vlog.statements)}): {'; '.join(sample)}")
+            v_schema = ifcopenshell.validate.json_logger()
+            ifcopenshell.validate.validate(m, v_schema, express_rules=False)
+            if v_schema.statements:
+                sample = [str(s.get("message", s))[:140] for s in v_schema.statements[:5]]
+                errors.append(f"{label}: ifc schema violations ({len(v_schema.statements)}): {'; '.join(sample)}")
+            elif warnings is not None:
+                v_expr = ifcopenshell.validate.json_logger()
+                ifcopenshell.validate.validate(m, v_expr, express_rules=True)
+                if v_expr.statements:
+                    sample = [str(s.get("message", s))[:120] for s in v_expr.statements[:3]]
+                    warnings.append(f"{label}: ifc EXPRESS WHERE-rule advisory ({len(v_expr.statements)}): {'; '.join(sample)}")
         except ImportError:
             pass
     except ImportError:
@@ -1299,7 +1421,7 @@ for raw in paths:
                 elif ext == ".json":
                     json.loads(p.read_text(encoding="utf-8"))
                 elif ext == ".ifc":
-                    audit_ifc_file(p, p.name, item["errors"], item["details"])
+                    audit_ifc_file(p, p.name, item["errors"], item["details"], item["warnings"])
                 elif ext == ".dxf":
                     audit_dxf_file(p, p.name, item["errors"], item["details"])
                 elif ext == ".csv":
@@ -1318,6 +1440,41 @@ for raw in paths:
 print(json.dumps({"passed": all(x["ok"] for x in out), "findings": out}))
 """.strip()
     return f"PLE_AUDIT_PATHS={json.dumps(json.dumps(list(paths)))} python3 -c {json.dumps(py_code)}"
+
+
+def build_container_mirror_sync_script(paths: tuple[str, ...] | list[str]) -> str:
+    """Returns a strictly general-purpose container script that copies any exact double-prefix
+    mirrored deliverable (e.g. `/filesystem/filesystem/...` -> `/filesystem/...`) when the
+    canonical target does not yet exist and the mirror is a non-empty regular file.
+    """
+    py_code = r"""
+import json, os, pathlib, posixpath, shutil
+
+paths = json.loads(os.environ["PLE_SYNC_PATHS"])
+synced = []
+for raw in paths:
+    dst = pathlib.Path(raw)
+    if dst.exists() and not dst.is_symlink() and dst.is_file() and dst.stat().st_size > 0:
+        continue
+    norm = posixpath.normpath(raw)
+    parts = [p for p in norm.split("/") if p]
+    cands = []
+    if len(parts) >= 2:
+        cands.append("/" + "/".join([parts[0], parts[0]] + parts[1:]))
+    if len(parts) >= 3:
+        cands.append("/" + "/".join(parts[:2] + parts[:2] + parts[2:]))
+    for cand in cands:
+        if cand == norm:
+            continue
+        src = pathlib.Path(cand)
+        if src.exists() and not src.is_symlink() and src.is_file() and src.stat().st_size > 0:
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(src, dst)
+            synced.append({"src": cand, "dst": raw, "bytes": dst.stat().st_size})
+            break
+print(json.dumps({"synced": synced}))
+""".strip()
+    return f"PLE_SYNC_PATHS={json.dumps(json.dumps(list(paths)))} python3 -c {json.dumps(py_code)}"
 
 
 def build_container_diff_script(

@@ -96,7 +96,7 @@ SOLVER_SYSTEM = """You are PLE-Forge, a licensed-grade autonomous physical engin
 Your tools act inside the container (`bash` starts in {workdir}, plus `read_file`, `view_image`, `write_file`, `edit_file`{mcp_clause}).
 
 MANDATORY ENGINEERING PROTOCOL:
-1. DOCUMENT GOVERNANCE & BATCHING FIRST: The Workspace Snapshot below already lists workspace files — do NOT waste Turn 1 running `ls`/`find` on already-listed directories. Before calculating anything, inspect ALL correspondence (`.eml`, RFIs, addenda, memos) and governing criteria/specs to identify which revision governs and ignore superseded revisions. Batch independent tool calls in parallel (up to 6 per turn) or write one Python inspection script under `/tmp/` to extract key sections from multiple PDFs/spreadsheets/CAD files in a single turn instead of reading one file per turn.
+1. DOCUMENT GOVERNANCE & BATCHING FIRST: The Workspace Snapshot below already lists workspace files — do NOT waste Turn 1 running `ls`/`find` on already-listed directories. Before calculating anything, inspect ALL correspondence (`.eml`, RFIs, addenda, memos) and governing criteria/specs to identify which revision governs and ignore superseded revisions. Batch independent tool calls in parallel (up to 6 per turn) or write one Python inspection script under `/tmp/` to extract key sections from multiple PDFs/spreadsheets/CAD files in a single turn instead of reading one file per turn. For large multi-page reference PDFs (>20 pages), query by TOC/keyword in Python rather than dumping full text to stdout.
 2. TWO-STAGE PARALLEL VISUAL INSPECTION OF DRAWINGS & SCHEMATICS: Whenever the project includes engineering drawings, plans, sections, schedules, or schematics (`.png`, `.jpg`, `.pdf`), batch independent `view_image(path)` calls in parallel (4-6 sheets per turn, not 1 per turn!) to survey full sheets quickly while preserving KV prefix cache. Record exact dimensions, schedules, and coordinates in your notes or `/tmp/` immediately after viewing, then zoom into dense callout zones (plan grid, notes, schedules, title/revision block) using normalized `crop=[x0, y0, x1, y1]` — NEVER guess blurry callouts, grid letters, or revision dates from a downscaled overview.
 3. HARD CONSTRAINTS BEFORE OPTIMIZATION (G = 1 GATE): Many tasks score `0.4*p + 0.6*G*O'` where breaking ANY single hard safety, code, clearance, or schema constraint sets G = 0 and forfeits 60% of the score. List every hard constraint first and verify ALL of them programmatically with Python (`scipy`, `numpy`, `ifcopenshell`, `ezdxf`, `shapely`, `pulp`, `ortools`, `z3`, `openpyxl`, `python-docx`, `pymupdf`) — NEVER rely on mental math or eyeballing drawings.
 4. EARLY COMPLETE DRAFT: Write a complete, valid first version of every required deliverable well before the deadline (aim for <= 35% of time budget), then refine, optimize cost/objective O', and verify in place. Keep temporary scratch scripts under `/tmp/` so deliverable directories stay clean.
@@ -887,7 +887,10 @@ async def discover_workspace(
             for f in files[:150]:
                 fp = str(f["path"])
                 disp = fp[len(common_root) + 1 :] if common_root and fp.startswith(common_root + "/") else fp
-                lines.append(f"  - `{disp}` ({_fmt_size(int(f.get('size', 0)))})")
+                sz_s = _fmt_size(int(f.get("size", 0)))
+                pg_n = f.get("pages")
+                meta_s = f"{sz_s}, {pg_n}p" if isinstance(pg_n, int) and pg_n > 0 else sz_s
+                lines.append(f"  - `{disp}` ({meta_s})")
             if len(files) > 150:
                 lines.append(f"  - ... ({len(files) - 150} more files; inspect via bash)")
             else:
@@ -913,6 +916,18 @@ async def discover_workspace(
                     shs = ", ".join(f"`{s}`" for s in (x.get("sheets") or [])[:20])
                     lines.append(f"  - `{disp}`: {shs}")
 
+            dxf_index = data.get("dxf_index") or []
+            if dxf_index:
+                lines.append("### CAD Drawing Index (`.dxf`, zero-token pre-scan)")
+                for dx in dxf_index[:20]:
+                    dp = str(dx.get("path") or "")
+                    disp = dp[len(common_root) + 1 :] if common_root and dp.startswith(common_root + "/") else dp
+                    lyrs = ", ".join(f"`{l}`" for l in (dx.get("layers") or [])[:10])
+                    lyr_clause = f"; layers: {lyrs}" if lyrs else ""
+                    lines.append(
+                        f"  - `{disp}` ({dx.get('entities', 0)} entities, {dx.get('texts', 0)} text{lyr_clause})"
+                    )
+
             return "\n".join(lines), snapshot
     except Exception as exc:
         await session.log(f"workspace probe skipped: {exc}")
@@ -920,6 +935,31 @@ async def discover_workspace(
         f"## Workspace Snapshot\n- workdir: `{session.workdir}`\n- {contract.to_prompt_block()}",
         snapshot,
     )
+
+
+async def sync_mirrored_deliverables(
+    session: taskbridge.Session,
+    contract: verifier.DeliverableContract,
+) -> list[dict[str, Any]]:
+    """Zero-token safety net: copies exact double-prefix mirrored deliverables
+    (e.g. `/filesystem/filesystem/...` -> `/filesystem/...`) when canonical path is missing.
+    """
+    if not contract.required_files:
+        return []
+    cmd = verifier.build_container_mirror_sync_script(contract.required_files)
+    try:
+        res = await session.exec(cmd, timeout_sec=20)
+        if res.get("exit_code") == 0 and res.get("output", "").strip():
+            data = json.loads(res["output"].strip().splitlines()[-1])
+            synced = list(data.get("synced") or [])
+            for item in synced:
+                await session.log(
+                    f"mirror auto-sync: copied {item.get('src')} -> {item.get('dst')} ({item.get('bytes', 0)} bytes)"
+                )
+            return synced
+    except Exception as exc:
+        await session.log(f"mirror auto-sync skipped: {exc}")
+    return []
 
 
 async def run_container_prefinish_audit(
@@ -931,12 +971,15 @@ async def run_container_prefinish_audit(
 ) -> tuple[bool, str]:
     """Runs zero-token deterministic deliverable integrity checks inside the container.
 
-    1. When explicit deliverable paths exist in `contract.required_files`, audits every
-       path (including deep inside-ZIP .xlsx/.pdf/.ifc/.py checks).
+    1. When explicit deliverable paths exist in `contract.required_files`, first
+       auto-syncs any exact double-prefix mirror (`/filesystem/filesystem/...`), then
+       audits every path (including deep inside-ZIP .xlsx/.pdf/.ifc/.py checks).
     2. When no explicit deliverable path was parsed (free-form rubric tasks), diffs the
        workspace against `initial_snapshot` to block zero-output premature completion and
        audits every newly created/modified deliverable file.
     """
+    if contract.required_files:
+        await sync_mirrored_deliverables(session, contract)
     audit_paths: list[str] = list(contract.required_files)
     if not audit_paths and initial_snapshot is not None:
         diff_cmd = verifier.build_container_diff_script(session.workdir, initial_snapshot)
@@ -997,6 +1040,8 @@ async def run_container_prefinish_audit(
             lines.append(f"  [{mark}] {f['path']} ({f.get('size', 0)} bytes){extra}")
             for err in f.get("errors") or []:
                 lines.append(f"       ERROR: {err}")
+            for warn in f.get("warnings") or []:
+                lines.append(f"       WARN: {warn}")
         return passed, "\n".join(lines)
     except Exception as exc:
         return False, f"Audit parsing error: {exc}"
@@ -1344,6 +1389,7 @@ class PLEForgeHarness:
         enable_prefinish: bool = False,
         record_final: bool = False,
         read_only: bool = False,
+        emit_wrap_up_summary: bool = True,
         max_turns: int = 220,
     ) -> str:
         prefinish_repairs = 0
@@ -1359,6 +1405,8 @@ class PLEForgeHarness:
             left = session.time_left()
             wrap_up = force_wrap_up or (left is not None and left <= until_sec)
             if wrap_up:
+                if not emit_wrap_up_summary:
+                    return cut_head or session.final_message or ""
                 if not messages or messages[-1].get("role") != "user" or "Time budget for this phase" not in str(messages[-1].get("content", "")):
                     messages.append(
                         {
@@ -1400,7 +1448,11 @@ class PLEForgeHarness:
                     until_sec=until_sec,
                 )
             except asyncio.TimeoutError:
-                # If a normal tool-calling turn timed out at the phase boundary,
+                # At a non-final phase boundary, hand straight off to Stage 4 without
+                # burning an intermediate wrap-up LLM call or stranding verify_reserve.
+                if not emit_wrap_up_summary:
+                    return cut_head or session.final_message or ""
+                # If a normal tool-calling turn timed out at the final deadline,
                 # switch immediately into the wrap-up summary call instead of aborting early.
                 rem_now = session.time_left()
                 if not wrap_up and (rem_now is None or rem_now > 8.0):
@@ -1604,22 +1656,24 @@ class PLEForgeHarness:
             {"role": "user", "content": user_prompt},
         ]
 
+        use_verify_handoff = self.config.max_verify_rounds > 0 and verify_reserve > eff_wrap_up
         summary = await self._run_loop(
             session,
             mcp,
             work_msgs,
             solver_tools,
-            until_sec=verify_reserve if self.config.max_verify_rounds > 0 else eff_wrap_up,
+            until_sec=verify_reserve if use_verify_handoff else eff_wrap_up,
             contract=contract,
             initial_snapshot=initial_snapshot,
             enable_prefinish=self.config.enable_prefinish_gate,
             record_final=True,
+            emit_wrap_up_summary=not use_verify_handoff,
         )
 
         # Stage E: Fresh-context independent adversarial verifier loop (with vision + read-only MCP).
         for rnd in range(self.config.max_verify_rounds):
             left = session.time_left()
-            if left is not None and left < eff_wrap_up + eff_min_verify:
+            if left is not None and left < eff_wrap_up + 12.0:
                 break
             audit_ok, audit_report = await run_container_prefinish_audit(
                 session,
@@ -1633,6 +1687,9 @@ class PLEForgeHarness:
                 await session.log(f"verifier round {rnd + 1}: deterministic audit failed; routing directly to solver repair")
                 verdict = audit_report
             else:
+                if left is not None and left < eff_wrap_up + eff_min_verify:
+                    await session.log(f"verifier round {rnd + 1}: deterministic audit passed; skipping LLM verifier due to remaining time ({left:.1f}s)")
+                    break
                 v_msgs: list[dict[str, Any]] = [
                     {
                         "role": "system",
@@ -1660,7 +1717,8 @@ class PLEForgeHarness:
                 await session.log(f"verifier round {rnd + 1}: {verdict[:400]}")
                 if verdict.strip("*_. \r\n\t").upper() in ("", "PASS"):
                     break
-            if session.time_left() is not None and session.time_left() <= eff_wrap_up + 20.0:
+            rem_fix = session.time_left()
+            if rem_fix is not None and rem_fix <= eff_wrap_up + 12.0:
                 break
             work_msgs.append(
                 {
@@ -1684,15 +1742,38 @@ class PLEForgeHarness:
                     initial_snapshot=initial_snapshot,
                     enable_prefinish=self.config.enable_prefinish_gate,
                     record_final=True,
+                    emit_wrap_up_summary=True,
                 )
                 or summary
             )
+
+        # Final zero-token safety net: ensure any exact double-prefix mirror is synced to canonical path
+        if contract.required_files:
+            await sync_mirrored_deliverables(session, contract)
+
+        # If Stage 2 handed off without emitting a summary and Stage 4 exited cleanly without repair,
+        # emit one concise final wrap-up sign-off if time permits.
+        if not (summary or session.final_message):
+            rem_end = session.time_left()
+            if rem_end is None or rem_end > 8.0:
+                summary = await self._run_loop(
+                    session,
+                    mcp,
+                    work_msgs,
+                    solver_tools,
+                    until_sec=max(rem_end or 0.0, 999_999.0),
+                    contract=None,
+                    enable_prefinish=False,
+                    record_final=True,
+                    emit_wrap_up_summary=True,
+                    max_turns=1,
+                )
 
         cache_pct = (
             100.0 * self.total_cache_read_tokens / max(self.total_input_tokens, 1)
         )
         await session.log(
-            f"PLE-Forge v2.7 finished: calls={self.total_calls} "
+            f"PLE-Forge v2.8 finished: calls={self.total_calls} "
             f"cache_hit={cache_pct:.1f}% est_cost_usd=${self.total_cost_usd:.4f}"
         )
         return summary or session.final_message
