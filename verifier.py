@@ -330,6 +330,42 @@ class ArtifactFinding:
     details: dict[str, Any] = dataclasses.field(default_factory=dict)
 
 
+def format_ifc_spatial_summary(
+    spatial: dict[str, Any], max_items: int = 20
+) -> list[str]:
+    """Formats a compact general-purpose IFC4 spatial geometry table for audit reports and cold verifiers."""
+    prods = spatial.get("products") or []
+    if not prods:
+        return []
+    u = spatial.get("unit_scale_m")
+    u_str = f"unit_scale_m={u:g}" if isinstance(u, (int, float)) else "unit_scale_m=unknown"
+    ext = spatial.get("scene_extent_m")
+    ext_str = f", scene_extent={ext:.2f}m" if isinstance(ext, (int, float)) else ""
+    total_n = int(spatial.get("product_count") or len(prods))
+    lines = [f"IFC Spatial Geometry Summary ({u_str}, {total_n} Body product(s){ext_str}):"]
+    for item in prods[:max_items]:
+        bb = item.get("bbox") or [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+        st = int(item.get("storeys") or 0)
+        st_s = f", storeys={st}" if st else ""
+        lines.append(
+            f"  - {item.get('type', 'IfcProduct')} '{item.get('name', '?')}': "
+            f"bbox=[{bb[0]:.2f},{bb[1]:.2f},{bb[2]:.2f}..{bb[3]:.2f},{bb[4]:.2f},{bb[5]:.2f}] "
+            f"size={item.get('dx', 0.0):.2f}x{item.get('dy', 0.0):.2f}x{item.get('dz', 0.0):.2f}m "
+            f"area={item.get('area_m2', 0.0):.2f}m2{st_s}"
+        )
+    if len(prods) > max_items:
+        lines.append(f"  - ... ({len(prods) - max_items} additional Body product(s) omitted)")
+    overlaps = spatial.get("overlaps") or []
+    if overlaps:
+        ov_s = ", ".join(f"{o['a']}<->{o['b']}({o['area_m2']:.2f}m2)" for o in overlaps[:6])
+        lines.append(f"  - Spatial overlaps ({len(overlaps)}): {ov_s}")
+    closest = spatial.get("closest_pairs") or []
+    if closest:
+        cl_s = ", ".join(f"{c['a']}<->{c['b']}={c['clearance_m']:.2f}m" for c in closest[:5])
+        lines.append(f"  - Closest pairwise XY clearances: {cl_s}")
+    return lines
+
+
 @dataclasses.dataclass
 class AuditReport:
     """Aggregate result of deterministic pre-finish deliverable verification."""
@@ -343,6 +379,10 @@ class AuditReport:
         for f in self.findings:
             mark = "OK" if f.ok else "ERR"
             lines.append(f"  [{mark}] {f.path} ({f.size} bytes)")
+            spatial = (f.details or {}).get("ifc_spatial")
+            if isinstance(spatial, dict):
+                for sl in format_ifc_spatial_summary(spatial):
+                    lines.append(f"       {sl}")
             for err in f.errors:
                 lines.append(f"       ERROR: {err}")
             for warn in f.warnings:
@@ -694,19 +734,209 @@ def _check_ifc(path: pathlib.Path, finding: ArtifactFinding) -> None:
         try:
             import ifcopenshell.geom  # type: ignore
 
-            body_prods = [pr for pr in products if _product_has_3d_body(pr)]
+            unit_scale_m: float | None = None
+            try:
+                import ifcopenshell.util.unit as _ifc_unit  # type: ignore
+
+                unit_scale_m = float(_ifc_unit.calculate_unit_scale(model))
+            except Exception:
+                unit_scale_m = None
+
+            storey_counts: dict[int, int] = {}
+            for rel in model.by_type("IfcRelAggregates"):
+                parent = getattr(rel, "RelatingObject", None)
+                if parent is not None and parent.is_a("IfcBuilding"):
+                    st_cnt = sum(
+                        1
+                        for ch in (getattr(rel, "RelatedObjects", None) or ())
+                        if ch.is_a("IfcBuildingStorey")
+                    )
+                    if st_cnt:
+                        storey_counts[parent.id()] = storey_counts.get(parent.id(), 0) + st_cnt
+
+            def _prod_sort_key(pr: Any) -> tuple[int, str, int]:
+                if pr.is_a("IfcBuilding"):
+                    rk = 0
+                elif pr.is_a("IfcBuildingStorey"):
+                    rk = 1
+                elif pr.is_a("IfcSpace"):
+                    rk = 2
+                else:
+                    rk = 3
+                return (rk, str(getattr(pr, "Name", "") or ""), int(pr.id()))
+
+            body_prods = sorted(
+                (pr for pr in products if _product_has_3d_body(pr)),
+                key=_prod_sort_key,
+            )
             if body_prods:
                 settings = ifcopenshell.geom.settings()
+                try:
+                    settings.set("use-world-coords", True)
+                except Exception:
+                    try:
+                        settings.set(settings.USE_WORLD_COORDS, True)
+                    except Exception:
+                        pass
+                try:
+                    from shapely.geometry import MultiPoint as _ShMultiPoint  # type: ignore
+                    from shapely.geometry import Polygon as _ShPolygon  # type: ignore
+                    from shapely.ops import unary_union as _sh_union  # type: ignore
+
+                    has_shapely = True
+                except ImportError:
+                    has_shapely = False
+
                 geom_errs: list[str] = []
+                spatial_items: list[dict[str, Any]] = []
+                poly_map: list[Any] = []
                 for pr in body_prods[:40]:
+                    pname = str(getattr(pr, "Name", "") or f"#{pr.id()}")
                     try:
                         sh = ifcopenshell.geom.create_shape(settings, pr)
                         verts = getattr(sh.geometry, "verts", ())
+                        faces = getattr(sh.geometry, "faces", ())
                         if len(verts) < 9:
-                            geom_errs.append(f"{pr.is_a()}({getattr(pr, 'Name', '')}): <3 vertices")
+                            geom_errs.append(f"{pr.is_a()}({pname}): <3 vertices")
+                            continue
+                        pts = [
+                            (float(verts[i]), float(verts[i + 1]), float(verts[i + 2]))
+                            for i in range(0, len(verts) - 2, 3)
+                        ]
+                        xs = [q[0] for q in pts]
+                        ys = [q[1] for q in pts]
+                        zs = [q[2] for q in pts]
+                        x0, x1 = min(xs), max(xs)
+                        y0, y1 = min(ys), max(ys)
+                        z0, z1 = min(zs), max(zs)
+                        dx, dy, dz = x1 - x0, y1 - y0, z1 - z0
+                        bbox_area = dx * dy
+                        fp_poly = None
+                        area_m2 = bbox_area
+                        if has_shapely:
+                            try:
+                                if faces and len(faces) <= 9000:
+                                    tris = []
+                                    for fi in range(0, len(faces) - 2, 3):
+                                        p0 = pts[faces[fi]]
+                                        p1 = pts[faces[fi + 1]]
+                                        p2 = pts[faces[fi + 2]]
+                                        a2 = abs(
+                                            (p1[0] - p0[0]) * (p2[1] - p0[1])
+                                            - (p2[0] - p0[0]) * (p1[1] - p0[1])
+                                        )
+                                        if a2 > 1e-8:
+                                            tp = _ShPolygon(
+                                                [(p0[0], p0[1]), (p1[0], p1[1]), (p2[0], p2[1])]
+                                            )
+                                            if tp.is_valid and tp.area > 1e-8:
+                                                tris.append(tp)
+                                    if tris:
+                                        fp_poly = _sh_union(tris)
+                                if fp_poly is None or fp_poly.is_empty:
+                                    fp_poly = _ShMultiPoint([(q[0], q[1]) for q in pts]).convex_hull
+                                if not fp_poly.is_valid:
+                                    fp_poly = fp_poly.buffer(0)
+                                area_m2 = float(fp_poly.area)
+                            except Exception:
+                                fp_poly = None
+                                area_m2 = bbox_area
+                        if dz <= 1e-6 or area_m2 <= 1e-6:
+                            finding.warnings.append(
+                                f"ifc degenerate geometry on {pr.is_a()} '{pname}' (dz={dz:.4f}m, area={area_m2:.4f}m2)"
+                            )
+                        spatial_items.append(
+                            {
+                                "type": pr.is_a(),
+                                "name": pname,
+                                "bbox": [round(x0, 3), round(y0, 3), round(z0, 3), round(x1, 3), round(y1, 3), round(z1, 3)],
+                                "dx": round(dx, 3),
+                                "dy": round(dy, 3),
+                                "dz": round(dz, 3),
+                                "area_m2": round(area_m2, 3),
+                                "bbox_area_m2": round(bbox_area, 3),
+                                "storeys": storey_counts.get(pr.id(), 0),
+                            }
+                        )
+                        poly_map.append(fp_poly)
                     except Exception as gexc:
-                        geom_errs.append(f"{pr.is_a()}({getattr(pr, 'Name', '')}): {str(gexc)[:110]}")
+                        geom_errs.append(f"{pr.is_a()}({pname}): {str(gexc)[:110]}")
                 finding.details["body_products_checked"] = min(len(body_prods), 40)
+                if spatial_items:
+                    sx0 = min(it["bbox"][0] for it in spatial_items)
+                    sy0 = min(it["bbox"][1] for it in spatial_items)
+                    sz0 = min(it["bbox"][2] for it in spatial_items)
+                    sx1 = max(it["bbox"][3] for it in spatial_items)
+                    sy1 = max(it["bbox"][4] for it in spatial_items)
+                    sz1 = max(it["bbox"][5] for it in spatial_items)
+                    bldg_idxs = [i for i, it in enumerate(spatial_items) if it["type"] == "IfcBuilding"]
+                    check_bldg_mode = len(bldg_idxs) >= 2
+                    pair_idxs = bldg_idxs if check_bldg_mode else (list(range(len(spatial_items))) if len(spatial_items) <= 30 else [])
+                    overlaps: list[dict[str, Any]] = []
+                    clearances: list[dict[str, Any]] = []
+                    for ii in range(len(pair_idxs)):
+                        ia = pair_idxs[ii]
+                        a = spatial_items[ia]
+                        ba = a["bbox"]
+                        pa = poly_map[ia]
+                        for jj in range(ii + 1, len(pair_idxs)):
+                            ib = pair_idxs[jj]
+                            b = spatial_items[ib]
+                            bb = b["bbox"]
+                            pb = poly_map[ib]
+                            z_ov = min(ba[5], bb[5]) - max(ba[2], bb[2])
+                            if not check_bldg_mode and z_ov <= 0.005:
+                                continue
+                            bx_ov = max(0.0, min(ba[3], bb[3]) - max(ba[0], bb[0]))
+                            by_ov = max(0.0, min(ba[4], bb[4]) - max(ba[1], bb[1]))
+                            inter_a = 0.0
+                            dist_m: float | None = None
+                            if pa is not None and pb is not None:
+                                try:
+                                    if bx_ov > 0.0 and by_ov > 0.0:
+                                        inter_a = float(pa.intersection(pb).area)
+                                    if check_bldg_mode:
+                                        dist_m = float(pa.distance(pb))
+                                except Exception:
+                                    inter_a = bx_ov * by_ov
+                            else:
+                                inter_a = bx_ov * by_ov
+                                if check_bldg_mode:
+                                    gx = max(0.0, max(ba[0] - bb[3], bb[0] - ba[3]))
+                                    gy = max(0.0, max(ba[1] - bb[4], bb[1] - ba[4]))
+                                    dist_m = math.hypot(gx, gy)
+                            ov_thresh = 0.05 if check_bldg_mode else 1e-4
+                            if inter_a > ov_thresh:
+                                overlaps.append(
+                                    {
+                                        "a": a["name"],
+                                        "b": b["name"],
+                                        "area_m2": round(inter_a, 3),
+                                    }
+                                )
+                            elif check_bldg_mode and dist_m is not None:
+                                clearances.append(
+                                    {
+                                        "a": a["name"],
+                                        "b": b["name"],
+                                        "clearance_m": round(dist_m, 3),
+                                    }
+                                )
+                    overlaps.sort(key=lambda o: -o["area_m2"])
+                    clearances.sort(key=lambda c: c["clearance_m"])
+                    for ov in overlaps[:6]:
+                        finding.warnings.append(
+                            f"ifc spatial overlap between '{ov['a']}' and '{ov['b']}' (2D overlap={ov['area_m2']:.2f} m2)"
+                        )
+                    finding.details["ifc_spatial"] = {
+                        "unit_scale_m": unit_scale_m,
+                        "product_count": len(body_prods),
+                        "scene_bbox": [round(sx0, 3), round(sy0, 3), round(sz0, 3), round(sx1, 3), round(sy1, 3), round(sz1, 3)],
+                        "scene_extent_m": round(max(sx1 - sx0, sy1 - sy0), 3),
+                        "products": spatial_items,
+                        "overlaps": overlaps[:10],
+                        "closest_pairs": clearances[:6],
+                    }
                 if geom_errs:
                     finding.errors.append(
                         f"ifc 3D geometry tessellation failed on {len(geom_errs)}/{min(len(body_prods), 40)} Body product(s): {'; '.join(geom_errs[:4])}"
@@ -861,6 +1091,10 @@ def _check_zip(path: pathlib.Path, finding: ArtifactFinding) -> None:
                         _check_ifc(tmp_ifc, sub_f)
                         for e in sub_f.errors:
                             finding.errors.append(f"zip member {info.filename}: {e}")
+                        for w in sub_f.warnings:
+                            finding.warnings.append(f"zip member {info.filename}: {w}")
+                        if "ifc_spatial" in sub_f.details and "ifc_spatial" not in finding.details:
+                            finding.details["ifc_spatial"] = sub_f.details["ifc_spatial"]
                 elif mext == ".csv":
                     _audit_csv_bytes(zf.read(info.filename), f"zip member {info.filename}", finding.errors, finding.warnings)
                 elif mext == ".json":
@@ -1429,17 +1663,129 @@ def audit_ifc_file(fp, label, errors, details=None, warnings=None):
             pass
         try:
             import ifcopenshell.geom
-            body_prods = [pr for pr in prods if _has_3d_body(pr)]
+            unit_scale_m = None
+            try:
+                import ifcopenshell.util.unit as _ifc_unit
+                unit_scale_m = float(_ifc_unit.calculate_unit_scale(m))
+            except Exception:
+                unit_scale_m = None
+            storey_counts = {}
+            for rel in m.by_type("IfcRelAggregates"):
+                parent = getattr(rel, "RelatingObject", None)
+                if parent is not None and parent.is_a("IfcBuilding"):
+                    st_cnt = sum(1 for ch in (getattr(rel, "RelatedObjects", None) or ()) if ch.is_a("IfcBuildingStorey"))
+                    if st_cnt:
+                        storey_counts[parent.id()] = storey_counts.get(parent.id(), 0) + st_cnt
+            def _pk(pr):
+                rk = 0 if pr.is_a("IfcBuilding") else (1 if pr.is_a("IfcBuildingStorey") else (2 if pr.is_a("IfcSpace") else 3))
+                return (rk, str(getattr(pr, "Name", "") or ""), int(pr.id()))
+            body_prods = sorted((pr for pr in prods if _has_3d_body(pr)), key=_pk)
             if body_prods:
                 settings = ifcopenshell.geom.settings()
-                gerrs = []
+                try:
+                    settings.set("use-world-coords", True)
+                except Exception:
+                    try:
+                        settings.set(settings.USE_WORLD_COORDS, True)
+                    except Exception:
+                        pass
+                try:
+                    from shapely.geometry import MultiPoint as _ShMP, Polygon as _ShPoly
+                    from shapely.ops import unary_union as _sh_u
+                    has_sh = True
+                except ImportError:
+                    has_sh = False
+                gerrs, sitems, pmap = [], [], []
                 for pr in body_prods[:40]:
+                    pname = str(getattr(pr, "Name", "") or f"#{pr.id()}")
                     try:
                         sh = ifcopenshell.geom.create_shape(settings, pr)
-                        if len(getattr(sh.geometry, "verts", ())) < 9:
-                            gerrs.append(f"{pr.is_a()}({getattr(pr, 'Name', '')}): <3 vertices")
+                        verts = getattr(sh.geometry, "verts", ())
+                        faces = getattr(sh.geometry, "faces", ())
+                        if len(verts) < 9:
+                            gerrs.append(f"{pr.is_a()}({pname}): <3 vertices")
+                            continue
+                        pts = [(float(verts[i]), float(verts[i + 1]), float(verts[i + 2])) for i in range(0, len(verts) - 2, 3)]
+                        xs = [q[0] for q in pts]; ys = [q[1] for q in pts]; zs = [q[2] for q in pts]
+                        x0, x1, y0, y1, z0, z1 = min(xs), max(xs), min(ys), max(ys), min(zs), max(zs)
+                        dx, dy, dz = x1 - x0, y1 - y0, z1 - z0
+                        bbox_a = dx * dy
+                        fpoly, area_m2 = None, bbox_a
+                        if has_sh:
+                            try:
+                                if faces and len(faces) <= 9000:
+                                    tris = []
+                                    for fi in range(0, len(faces) - 2, 3):
+                                        p0, p1, p2 = pts[faces[fi]], pts[faces[fi + 1]], pts[faces[fi + 2]]
+                                        if abs((p1[0] - p0[0]) * (p2[1] - p0[1]) - (p2[0] - p0[0]) * (p1[1] - p0[1])) > 1e-8:
+                                            tp = _ShPoly([(p0[0], p0[1]), (p1[0], p1[1]), (p2[0], p2[1])])
+                                            if tp.is_valid and tp.area > 1e-8:
+                                                tris.append(tp)
+                                    if tris:
+                                        fpoly = _sh_u(tris)
+                                if fpoly is None or fpoly.is_empty:
+                                    fpoly = _ShMP([(q[0], q[1]) for q in pts]).convex_hull
+                                if not fpoly.is_valid:
+                                    fpoly = fpoly.buffer(0)
+                                area_m2 = float(fpoly.area)
+                            except Exception:
+                                fpoly, area_m2 = None, bbox_a
+                        if (dz <= 1e-6 or area_m2 <= 1e-6) and warnings is not None:
+                            warnings.append(f"{label}: ifc degenerate geometry on {pr.is_a()} '{pname}' (dz={dz:.4f}m, area={area_m2:.4f}m2)")
+                        sitems.append({
+                            "type": pr.is_a(), "name": pname,
+                            "bbox": [round(x0, 3), round(y0, 3), round(z0, 3), round(x1, 3), round(y1, 3), round(z1, 3)],
+                            "dx": round(dx, 3), "dy": round(dy, 3), "dz": round(dz, 3),
+                            "area_m2": round(area_m2, 3), "bbox_area_m2": round(bbox_a, 3),
+                            "storeys": storey_counts.get(pr.id(), 0),
+                        })
+                        pmap.append(fpoly)
                     except Exception as gexc:
-                        gerrs.append(f"{pr.is_a()}({getattr(pr, 'Name', '')}): {str(gexc)[:110]}")
+                        gerrs.append(f"{pr.is_a()}({pname}): {str(gexc)[:110]}")
+                if sitems:
+                    sx0 = min(it["bbox"][0] for it in sitems); sy0 = min(it["bbox"][1] for it in sitems); sz0 = min(it["bbox"][2] for it in sitems)
+                    sx1 = max(it["bbox"][3] for it in sitems); sy1 = max(it["bbox"][4] for it in sitems); sz1 = max(it["bbox"][5] for it in sitems)
+                    b_idxs = [i for i, it in enumerate(sitems) if it["type"] == "IfcBuilding"]
+                    b_mode = len(b_idxs) >= 2
+                    p_idxs = b_idxs if b_mode else (list(range(len(sitems))) if len(sitems) <= 30 else [])
+                    ovs, cls = [], []
+                    for ii in range(len(p_idxs)):
+                        ia = p_idxs[ii]; a = sitems[ia]; ba = a["bbox"]; pa = pmap[ia]
+                        for jj in range(ii + 1, len(p_idxs)):
+                            ib = p_idxs[jj]; b = sitems[ib]; bb = b["bbox"]; pb = pmap[ib]
+                            if not b_mode and (min(ba[5], bb[5]) - max(ba[2], bb[2])) <= 0.005:
+                                continue
+                            bx_o = max(0.0, min(ba[3], bb[3]) - max(ba[0], bb[0]))
+                            by_o = max(0.0, min(ba[4], bb[4]) - max(ba[1], bb[1]))
+                            ia_val, d_val = 0.0, None
+                            if pa is not None and pb is not None:
+                                try:
+                                    if bx_o > 0.0 and by_o > 0.0:
+                                        ia_val = float(pa.intersection(pb).area)
+                                    if b_mode:
+                                        d_val = float(pa.distance(pb))
+                                except Exception:
+                                    ia_val = bx_o * by_o
+                            else:
+                                ia_val = bx_o * by_o
+                                if b_mode:
+                                    d_val = math.hypot(max(0.0, max(ba[0] - bb[3], bb[0] - ba[3])), max(0.0, max(ba[1] - bb[4], bb[1] - ba[4])))
+                            if ia_val > (0.05 if b_mode else 1e-4):
+                                ovs.append({"a": a["name"], "b": b["name"], "area_m2": round(ia_val, 3)})
+                            elif b_mode and d_val is not None:
+                                cls.append({"a": a["name"], "b": b["name"], "clearance_m": round(d_val, 3)})
+                    ovs.sort(key=lambda o: -o["area_m2"])
+                    cls.sort(key=lambda c: c["clearance_m"])
+                    if warnings is not None:
+                        for ov in ovs[:6]:
+                            warnings.append(f"{label}: ifc spatial overlap between '{ov['a']}' and '{ov['b']}' (2D overlap={ov['area_m2']:.2f} m2)")
+                    if details is not None:
+                        details["ifc_spatial"] = {
+                            "unit_scale_m": unit_scale_m, "product_count": len(body_prods),
+                            "scene_bbox": [round(sx0, 3), round(sy0, 3), round(sz0, 3), round(sx1, 3), round(sy1, 3), round(sz1, 3)],
+                            "scene_extent_m": round(max(sx1 - sx0, sy1 - sy0), 3),
+                            "products": sitems, "overlaps": ovs[:10], "closest_pairs": cls[:6],
+                        }
                 if gerrs:
                     errors.append(f"{label}: ifc 3D geometry tessellation failed on {len(gerrs)}/{min(len(body_prods), 40)} Body product(s): {'; '.join(gerrs[:4])}")
         except ImportError:
@@ -1545,7 +1891,7 @@ for raw in paths:
                                 with tempfile.TemporaryDirectory() as td:
                                     fp = pathlib.Path(td) / "m.ifc"
                                     fp.write_bytes(zf.read(info.filename))
-                                    audit_ifc_file(fp, f"zip:{info.filename}", item["errors"])
+                                    audit_ifc_file(fp, f"zip:{info.filename}", item["errors"], item["details"], item["warnings"])
                             elif mext == ".csv":
                                 audit_csv_bytes(zf.read(info.filename), f"zip:{info.filename}", item["errors"])
                             elif mext == ".pdf":
@@ -1579,7 +1925,7 @@ for raw in paths:
                             elif tout.is_file() and tout.stat().st_size > 0:
                                 item["details"]["scratch_output_bytes"] = tout.stat().st_size
                                 if oname.endswith(".ifc"):
-                                    audit_ifc_file(tout, f"generated:{oname}", item["errors"], item["details"])
+                                    audit_ifc_file(tout, f"generated:{oname}", item["errors"], item["details"], item["warnings"])
                                 elif oname.endswith(".dxf"):
                                     audit_dxf_file(tout, f"generated:{oname}", item["errors"], item["details"])
                                 elif oname.endswith(".xlsx"):

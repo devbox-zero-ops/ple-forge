@@ -113,8 +113,8 @@ Your tools act inside the container (`bash` starts in {workdir}, plus `read_file
 MANDATORY ENGINEERING PROTOCOL:
 1. DOCUMENT GOVERNANCE & BATCHING FIRST: The Workspace Snapshot below already lists workspace files — do NOT waste Turn 1 running `ls`/`find` on already-listed directories. Before calculating anything, inspect ALL correspondence (`.eml`, RFIs, addenda, memos) and governing criteria/specs to identify which revision governs and ignore superseded revisions. Batch independent tool calls in parallel (up to 6 per turn) or write one Python inspection script under `/tmp/` to extract key sections from multiple PDFs/spreadsheets/CAD files in a single turn instead of reading one file per turn. For large multi-page reference PDFs (>20 pages), query by TOC/keyword in Python rather than dumping full text to stdout.
 2. TWO-STAGE PARALLEL VISUAL INSPECTION OF DRAWINGS & SCHEMATICS: Whenever the project includes engineering drawings, plans, sections, schedules, or schematics (`.png`, `.jpg`, `.pdf`), batch independent `view_image(path)` calls in parallel (4-6 sheets per turn, not 1 per turn!) to survey full sheets quickly while preserving KV prefix cache. Record exact dimensions, schedules, and coordinates in your notes or `/tmp/` immediately after viewing, then zoom into dense callout zones (plan grid, notes, schedules, title/revision block) using normalized `crop=[x0, y0, x1, y1]` — NEVER guess blurry callouts, grid letters, or revision dates from a downscaled overview.
-3. HARD CONSTRAINTS BEFORE OPTIMIZATION (G = 1 GATE): Many tasks score `0.4*p + 0.6*G*O'` where breaking ANY single hard safety, code, clearance, or schema constraint sets G = 0 and forfeits 60% of the score. List every hard constraint first and verify ALL of them programmatically with Python (`scipy`, `numpy`, `ifcopenshell`, `ezdxf`, `shapely`, `pulp`, `ortools`, `z3`, `openpyxl`, `python-docx`, `pymupdf`) — NEVER rely on mental math or eyeballing drawings.
-4. EARLY COMPLETE DRAFT & SCRIPT CONSOLIDATION: Consolidate parsing, constraint solving, programmatic self-verification assertions, and deliverable export into ONE `/tmp/` solver script so a complete, valid first draft of every required deliverable is written on disk early (aim for Turn 3–5 and <= 35% of time budget), then refine, optimize cost/objective O', and verify in place. Do NOT burn turns on redundant package-import checks already shown in the Workspace Snapshot or multiple disconnected exploratory scripts before emitting a working draft.
+3. HARD CONSTRAINTS BEFORE OPTIMIZATION (G = 1 GATE) & QUANTITATIVE SELF-VERIFICATION: Many tasks score `0.4*p + 0.6*G*O'` where breaking ANY single hard safety, code, clearance, or schema constraint sets G = 0 and forfeits 60% of the score. List every hard constraint first and verify ALL of them programmatically with Python (`scipy`, `numpy`, `ifcopenshell`, `ezdxf`, `shapely`, `pulp`, `ortools`, `z3`, `openpyxl`, `python-docx`, `pymupdf`) — NEVER rely on mental math, eyeballing drawings, or fabricated/uniform placeholder tables when physics or geometry inputs exist. After writing deliverables to disk, ALWAYS run a deterministic Python verification script that RELOADS the actual saved deliverable file(s) from disk and asserts every quantitative requirement (`>=`, `<=`, exact counts, areas, heights, clearances, capacities, equilibrium/cross-table agreement, unit conversions) with positive safety margin — NEVER leave any `>=` minimum or `<=` maximum on a razor edge where integer truncation or coordinate rounding drops a value below threshold, and NEVER hand-edit coordinates or tables without re-running the full post-export assertion suite.
+4. EARLY COMPLETE DRAFT & SCRIPT CONSOLIDATION: Consolidate parsing, programmatic constraint solving/layout optimization (solve coordinates/sizing mathematically in a Python loop or optimizer instead of burning turns on manual trial-and-error edits), post-export quantitative self-verification assertions, and deliverable export into ONE `/tmp/` solver script so a complete, valid first draft of every required deliverable is written on disk early (aim for Turn 3–5 and <= 40% of time budget), leaving clean runway for deterministic audit, independent verification, and repair. Do NOT burn turns on redundant package-import checks already shown in the Workspace Snapshot or multiple disconnected exploratory scripts before emitting a working draft.
 5. REAL BINARY FORMATS, IFC4 BIM, EXCEL CACHING & ISOLATED SCRIPT TESTING:
    - CRITICAL EXCEL RULE: Graders read `.xlsx` via `openpyxl(..., data_only=True)`. NEVER leave uncached Excel formulas (they read as `None`!) or `TBD/TBA/TODO/XXX` placeholders — write explicit computed numeric values directly OR recalculate via `libreoffice --headless --convert-to xlsx` and verify with `data_only=True`.
    - CRITICAL IFC4 BIM RULE: Whether writing raw STEP text or using `ifcopenshell`, ALWAYS emit valid 22-character IFC base64 `GlobalId`s (first char in `0-3`, alphabet `0-9A-Za-z_$` via `ifcopenshell.guid.new()` or standard 128-bit base64 — NEVER hex UUID substrings!), wrap placements in `IfcLocalPlacement` (or `$`, NEVER raw `IfcAxis2Placement3D`), pass `RelatedObjects` as a tuple `(#a,#b)`, keep STEP `#id`s unique, and verify positive extrusion depths, `ifcopenshell.validate(..., express_rules=False)`, and `ifcopenshell.geom.create_shape` tessellation when `ifcopenshell` is installed.
@@ -131,8 +131,9 @@ DO NOT create or modify any deliverable files or external MCP records.
 Inspect every deliverable file on disk using Python/bash (and `view_image` for drawings/PDFs) and check against the original task requirements:
 1. Exact deliverable path(s), archive members, and file readability (including `.xlsx` formula errors inside `.zip`).
 2. Document governance: did the engineer apply the latest governing revision / email addendum / MCP database state?
-3. Hard constraints (G = 1): independently recompute governing numbers, units, safety factors, code clauses, and geometric clearances/clashes.
-4. Completeness: are all requested tables, narratives, schedules, MCP work packages, and assumptions present?
+3. Hard constraints (G = 1), boundary precision & numerical integrity: independently recompute governing numbers, units, safety factors, code clauses, and geometric quantities directly from the saved deliverable files (inspecting any Deterministic Audit geometry/sheet summary above AND verifying in Python). Explicitly catch razor-edge/rounding breaches (e.g., area, height, clearance, or capacity falling even 1 unit below a `>=` minimum or above a `<=` maximum), spatial overlaps/clashes, discrepancies between the engineer's summary and saved file contents, or suspiciously uniform/fabricated table entries.
+4. Completeness & register precision: verify all requested tables, narratives, schedules, compliance-register clauses (all governing constraints captured, zero wrong/superseded clauses), MCP work packages, and assumptions are present.
+Consolidate your read-only checks into 1–2 Python scripts (complete your audit within 2–6 turns) so ample time remains for targeted solver repair.
 If EVERY requirement and hard constraint holds cleanly, reply with the single word `PASS`.
 Otherwise reply with a concise numbered list of concrete, actionable defects (with exact file paths, failing values, and expected values) for the engineer to fix."""
 
@@ -284,13 +285,29 @@ def compute_phase_budgets(
         eff_min_verify = float(MIN_VERIFY_SEC)
         solver_until = 2400.0 if max_verify_rounds > 0 else eff_wrap_up
         return eff_wrap_up, eff_min_verify, solver_until
-    eff_wrap_up = min(float(WRAP_UP_SEC), max(15.0, total_sec * 0.10))
+    eff_wrap_up = min(float(WRAP_UP_SEC), max(15.0, total_sec * 0.08))
     eff_min_verify = min(float(MIN_VERIFY_SEC), max(20.0, total_sec * 0.15))
     min_verify_window = eff_wrap_up + eff_min_verify
     if max_verify_rounds > 0 and total_sec >= min_verify_window * 2.0:
-        verify_reserve = min(max(total_sec * 0.25, min_verify_window + 10.0), 2400.0)
+        reserve_frac = 0.30 if total_sec <= 900.0 else 0.25
+        verify_reserve = min(
+            max(total_sec * reserve_frac, min_verify_window + 25.0),
+            total_sec * 0.42,
+            2400.0,
+        )
         return eff_wrap_up, eff_min_verify, verify_reserve
     return eff_wrap_up, eff_min_verify, eff_wrap_up
+
+
+def compute_verifier_until_sec(
+    left: float | None, eff_wrap_up: float, eff_min_verify: float
+) -> float:
+    """Computes Stage-4 Cold Verifier cutoff so >=50% of active Stage-4 runway stays reserved for Solver Repair."""
+    if left is None:
+        return eff_wrap_up + max(60.0, eff_min_verify * 0.55)
+    active_rem = max(0.0, left - eff_wrap_up)
+    repair_reserve = max(eff_min_verify * 0.55, active_rem * 0.50)
+    return min(eff_wrap_up + repair_reserve, max(eff_wrap_up, left - 15.0))
 
 
 def mark_claude_cache(
@@ -1136,6 +1153,10 @@ async def run_container_prefinish_audit(
             elif det.get("sheets"):
                 extra = f" | sheets={det['sheets'][:15]}"
             lines.append(f"  [{mark}] {f['path']} ({f.get('size', 0)} bytes){extra}")
+            spatial = det.get("ifc_spatial")
+            if isinstance(spatial, dict):
+                for sl in verifier.format_ifc_spatial_summary(spatial):
+                    lines.append(f"       {sl}")
             for err in f.get("errors") or []:
                 lines.append(f"       ERROR: {err}")
             for warn in f.get("warnings") or []:
@@ -1656,19 +1677,21 @@ class PLEForgeHarness:
                 record_final
                 and not nudged_draft
                 and total_budget is not None
-                and total_budget >= 600
+                and total_budget >= 240
                 and left is not None
-                and left <= total_budget * 0.65
+                and left <= total_budget - 0.50 * max(1.0, total_budget - until_sec)
             ):
                 nudged_draft = True
                 messages.append(
                     {
                         "role": "user",
                         "content": (
-                            "Milestone checkpoint (~35% elapsed): ensure a"
-                            " complete valid first draft of all required"
-                            " deliverables is written to disk now, then"
-                            " verify hard constraints and optimize."
+                            "Milestone checkpoint (~50% of solver phase elapsed): ensure a"
+                            " complete valid first draft of all required deliverables is"
+                            " written to disk now, run a Python verification script"
+                            " reloading the saved file(s) to assert every quantitative"
+                            " constraint with positive margin, and preserve runway for"
+                            " Stage 3–4 audit and repair."
                         ),
                     }
                 )
@@ -1986,10 +2009,10 @@ class PLEForgeHarness:
                         mcp,
                         v_msgs,
                         verifier_tools,
-                        until_sec=eff_wrap_up + min(60.0, eff_min_verify * 0.5),
+                        until_sec=compute_verifier_until_sec(left, eff_wrap_up, eff_min_verify),
                         record_final=False,
                         read_only=True,
-                        max_turns=30,
+                        max_turns=10,
                     )
                 except ModelAPIError as exc:
                     await session.log(
@@ -2008,8 +2031,10 @@ class PLEForgeHarness:
                     "content": (
                         "An independent principal engineer audited your"
                         f" deliverables and found these issues:\n{verdict}\n\n"
-                        "Fix every issue, re-verify hard constraints and files"
-                        " on disk, then reply with your updated final summary."
+                        "Fix every issue in your solver/generator script, EXECUTE"
+                        " it immediately to regenerate the deliverable(s) on disk,"
+                        " re-verify all hard constraints on the reloaded files,"
+                        " then reply with your updated final summary."
                     ),
                 }
             )
@@ -2069,7 +2094,7 @@ class PLEForgeHarness:
             else ""
         )
         await session.log(
-            f"PLE-Forge v2.11 finished: calls={self.total_calls} "
+            f"PLE-Forge v2.12 finished: calls={self.total_calls} "
             f"cache_hit={cache_pct:.1f}% est_cost_usd=${self.total_cost_usd:.4f}{models_clause}"
         )
         return summary or session.final_message

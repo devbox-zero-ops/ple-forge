@@ -3140,6 +3140,168 @@ def test_v210_batch_dev_eval_kit_artifacts_export_and_validation(tmp_path: pathl
     assert val["replayed_tasks"] == ["data-center-site-model"]
 
 
+# ---------------------------------------------------------------------------
+# v2.12 Regression Tests: General-Purpose IFC4 Spatial & Geometric Summary,
+# Tight-Budget Stage-4 Runway, and Quantitative Self-Verification Prompts
+# ---------------------------------------------------------------------------
+
+
+def test_v212_ifc4_spatial_geometry_summary_area_overlap_and_verifier_forwarding(
+    tmp_path: pathlib.Path,
+) -> None:
+    """Regression test (v2.12): general-purpose IFC4 spatial table reports world bbox, exact 2D area (incl. concave L-shape), storeys, overlaps, clearances, and forwards to Stage 4."""
+    ifcopenshell = pytest.importorskip("ifcopenshell")
+
+    def _build_ifc(out_path: pathlib.Path, *, with_overlap: bool) -> None:
+        m = ifcopenshell.file(schema="IFC4")
+        u_len = m.createIfcSIUnit(None, "LENGTHUNIT", None, "METRE")
+        units = m.createIfcUnitAssignment([u_len])
+        o3 = m.createIfcCartesianPoint((0.0, 0.0, 0.0))
+        dz = m.createIfcDirection((0.0, 0.0, 1.0))
+        dx = m.createIfcDirection((1.0, 0.0, 0.0))
+        ax0 = m.createIfcAxis2Placement3D(o3, dz, dx)
+        ctx = m.createIfcGeometricRepresentationContext(None, "Model", 3, 1e-5, ax0)
+        proj = m.createIfcProject(ifcopenshell.guid.new(), None, "SpatialProj", None, None, None, None, [ctx], units)
+        lp_site = m.createIfcLocalPlacement(None, ax0)
+        site = m.createIfcSite(ifcopenshell.guid.new(), None, "SITE", None, None, lp_site)
+        m.createIfcRelAggregates(ifcopenshell.guid.new(), None, None, None, proj, [site])
+
+        def _add_bldg(name: str, xy_pts: list[tuple[float, float]], height: float, shift: tuple[float, float, float] = (0.0, 0.0, 0.0), storeys: int = 0):
+            pts = [m.createIfcCartesianPoint(p) for p in xy_pts]
+            prof = m.createIfcArbitraryClosedProfileDef("AREA", None, m.createIfcPolyline(pts))
+            solid = m.createIfcExtrudedAreaSolid(prof, ax0, dz, height)
+            srep = m.createIfcShapeRepresentation(ctx, "Body", "SweptSolid", [solid])
+            prep = m.createIfcProductDefinitionShape(None, None, [srep])
+            ax_sh = m.createIfcAxis2Placement3D(m.createIfcCartesianPoint(shift), dz, dx)
+            lp = m.createIfcLocalPlacement(lp_site, ax_sh)
+            b = m.createIfcBuilding(ifcopenshell.guid.new(), None, name, None, None, lp, prep)
+            if storeys > 0:
+                sts = [
+                    m.createIfcBuildingStorey(ifcopenshell.guid.new(), None, f"{name}_L{k + 1}", None, None, lp, None, None, "ELEMENT", float(k * 4.0))
+                    for k in range(storeys)
+                ]
+                m.createIfcRelAggregates(ifcopenshell.guid.new(), None, None, None, b, sts)
+            return b
+
+        # BuildingA: 47 x 17 x 4 m (exact area = 799.0 m2, 2 storeys)
+        ba = _add_bldg("PlantA", [(0.0, 0.0), (47.0, 0.0), (47.0, 17.0), (0.0, 17.0), (0.0, 0.0)], 4.0, storeys=2)
+        # BuildingB: concave L-shape (20x20 minus 10x10 = 300.0 m2) shifted by (+5, +2, 0) -> world x in [65..85], y in [2..22]
+        bb = _add_bldg(
+            "WingL",
+            [(60.0, 0.0), (80.0, 0.0), (80.0, 10.0), (70.0, 10.0), (70.0, 20.0), (60.0, 20.0), (60.0, 0.0)],
+            6.0,
+            shift=(5.0, 2.0, 0.0),
+        )
+        bldgs = [ba, bb]
+        if with_overlap:
+            # Overlaps PlantA on x in [42..47], y in [0..10] -> 5 x 10 = 50.0 m2
+            bc = _add_bldg("AnnexC", [(42.0, 0.0), (52.0, 0.0), (52.0, 10.0), (42.0, 10.0), (42.0, 0.0)], 5.0)
+            bldgs.append(bc)
+        m.createIfcRelAggregates(ifcopenshell.guid.new(), None, None, None, site, bldgs)
+        m.write(str(out_path))
+
+    # 1. Overlapping model: schema OK (advisory warning only), exact concave area, world coords, and 50 m2 overlap detected
+    ifc_ov = tmp_path / "site_overlap.ifc"
+    _build_ifc(ifc_ov, with_overlap=True)
+    f_ov = verifier.audit_local_file(ifc_ov)
+    assert f_ov.ok, f_ov.errors
+    sp = f_ov.details["ifc_spatial"]
+    assert sp["unit_scale_m"] == pytest.approx(1.0)
+    by_name = {p["name"]: p for p in sp["products"]}
+    assert by_name["PlantA"]["area_m2"] == pytest.approx(799.0, abs=0.05)
+    assert by_name["PlantA"]["dx"] == pytest.approx(47.0, abs=0.05)
+    assert by_name["PlantA"]["dy"] == pytest.approx(17.0, abs=0.05)
+    assert by_name["PlantA"]["dz"] == pytest.approx(4.0, abs=0.05)
+    assert by_name["PlantA"]["storeys"] == 2
+    # World-space shift (+5, +2) applied AND concave L-shape exact area = 300 m2 (not 400 m2 bbox!)
+    assert by_name["WingL"]["bbox"][0] == pytest.approx(65.0, abs=0.05)
+    assert by_name["WingL"]["bbox"][1] == pytest.approx(2.0, abs=0.05)
+    assert by_name["WingL"]["area_m2"] == pytest.approx(300.0, abs=0.05)
+    assert by_name["WingL"]["bbox_area_m2"] == pytest.approx(400.0, abs=0.05)
+    assert any(
+        {o["a"], o["b"]} == {"PlantA", "AnnexC"} and o["area_m2"] == pytest.approx(50.0, abs=0.1)
+        for o in sp["overlaps"]
+    ), sp["overlaps"]
+    assert any("spatial overlap" in w.lower() for w in f_ov.warnings), f_ov.warnings
+
+    # 2. Clean non-overlapping model: exact pairwise clearance (65 - 47 = 18.0 m) & container audit forwards summary to Stage 4 Verifier!
+    out_dir = tmp_path / "submission"
+    out_dir.mkdir()
+    ifc_clean = out_dir / "model.ifc"
+    _build_ifc(ifc_clean, with_overlap=False)
+    cmd = verifier.build_container_audit_script(["/app/submission/model.ifc"])
+    res = local_runner._handle_request({"type": "exec", "command": cmd}, tmp_path, "/app", None)
+    data = json.loads(res["output"])
+    assert data["passed"] is True
+    c_sp = data["findings"][0]["details"]["ifc_spatial"]
+    assert c_sp["overlaps"] == []
+    assert c_sp["closest_pairs"][0]["clearance_m"] == pytest.approx(18.0, abs=0.05)
+
+    llm = ScriptedLLM(
+        [
+            harness_v1.ModelReply(
+                message={"role": "assistant", "content": "Generated /app/submission/model.ifc."},
+                finish_reason="stop",
+                input_tokens=200,
+                output_tokens=20,
+            ),
+            harness_v1.ModelReply(
+                message={"role": "assistant", "content": "PASS"},
+                finish_reason="stop",
+                input_tokens=300,
+                output_tokens=5,
+            ),
+        ]
+    )
+    sim = asyncio.run(
+        local_runner.run_local_protocol_session(
+            instruction="Write your IFC4 model to `/app/submission/model.ifc`.",
+            sandbox_dir=tmp_path,
+            workdir="/app",
+            llm_client=llm,
+            config=harness_v1.HarnessConfig(
+                model_name="gemini-4-neon",
+                enable_workspace_probe=False,
+                enable_prefinish_gate=True,
+                max_verify_rounds=1,
+            ),
+        )
+    )
+    assert sim.error_message is None
+    verifier_prompt = llm.seen_messages[1][1]["content"]
+    assert "IFC Spatial Geometry Summary" in verifier_prompt
+    assert "area=799.00m2" in verifier_prompt
+    assert "area=300.00m2" in verifier_prompt
+    assert "Closest pairwise XY clearances" in verifier_prompt
+
+
+def test_v212_tight_budget_phase_reserve_and_margin_discipline() -> None:
+    """Regression test (v2.12): tight budgets (300-600s) reserve real Stage-4 audit+repair runway, Stage-4 verifier reserves >=50% active runway for repair, and prompts enforce general-purpose quantitative self-verification."""
+    for total in (300.0, 480.0, 600.0, 900.0, 1800.0, 3600.0):
+        wrap, min_v, until = harness_v1.compute_phase_budgets(total, max_verify_rounds=2)
+        assert until >= wrap + min_v + 20.0, (
+            f"Insufficient Stage-4 repair runway at total={total}: until={until}, wrap={wrap}, min_v={min_v}"
+        )
+        assert until <= total * 0.45, f"Stage-4 reserve too greedy at total={total}: until={until}"
+        # Stage-4 Cold Verifier cutoff must preserve >=50% of active Stage-4 runway for Solver Repair
+        v_until = harness_v1.compute_verifier_until_sec(until, wrap, min_v)
+        active = until - wrap
+        repair_runway = v_until - wrap
+        assert repair_runway >= active * 0.49, (
+            f"Verifier starved repair runway at total={total}: repair={repair_runway}, active={active}"
+        )
+        assert v_until <= until - 15.0
+    # Verify Stage-2/Stage-4 prompts include general-purpose post-export verification & margin checks with zero benchmark leakage
+    assert "RELOADS the actual saved deliverable" in harness_v1.SOLVER_SYSTEM
+    assert "positive safety margin" in harness_v1.SOLVER_SYSTEM
+    assert "razor-edge/rounding breaches" in harness_v1.VERIFIER_SYSTEM
+    assert "2–6 turns" in harness_v1.VERIFIER_SYSTEM
+    for forbidden in ("DCBim", "CTP", "wind-diaphragm", "lv-cable", "p6_002"):
+        assert forbidden not in harness_v1.SOLVER_SYSTEM
+        assert forbidden not in harness_v1.VERIFIER_SYSTEM
+
+
+
 
 
 
