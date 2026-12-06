@@ -3528,7 +3528,7 @@ def test_v213_ifc4_cross_category_circulation_overlap_and_mep_3d_clash_audit(
     v_prompt = llm.seen_messages[1][1]["content"]
     assert "3D hard clashes (12, showing top 10)" in v_prompt
     assert "WARN: ifc 3D hard clash" in v_prompt
-    assert any("PLE-Forge v2.13 finished:" in lg for lg in sim.logs)
+    assert any("PLE-Forge v2." in lg and "finished:" in lg for lg in sim.logs)
 
 
 def test_v213_xlsx_template_sheet_integrity_and_uniform_dummy_column_audit(
@@ -3739,6 +3739,532 @@ def test_v213_xlsx_template_sheet_integrity_and_uniform_dummy_column_audit(
         "p6_002",
         "DH_P1",
         "RD_S1",
+    ):
+        assert forbidden not in v_src, f"Benchmark string leaked into verifier.py: {forbidden}"
+        assert forbidden not in h_src, f"Benchmark string leaked into harness_v1.py: {forbidden}"
+
+
+# ---------------------------------------------------------------------------
+# v2.14 Regression Tests: Runtime ifcopenshell API Introspection, Smart
+# Scratch Diagnostics, Excel Stale-Formula Recomputation, Header-Only Tabs,
+# CSV Uniform Placeholders, Stub DXF, IFC4 Containment/Unit-Scale/MEP Guards
+# & Stage-4 Read-Only Mutation Guard
+# ---------------------------------------------------------------------------
+
+
+def test_v214_ifcopenshell_runtime_introspection_and_smart_scratch_diagnostics(
+    tmp_path: pathlib.Path,
+) -> None:
+    """Regression test (v2.14): Turn-0 probe introspects live ifcopenshell APIs, and isolated .py scratch audit preserves user script line + live API hints."""
+    pytest.importorskip("ifcopenshell")
+    import os
+    import subprocess
+
+    # 1. Direct runtime introspection returns live version & core API signatures
+    rt = verifier.introspect_ifcopenshell_runtime()
+    assert rt is not None
+    assert rt["version"]
+    joined_sigs = " | ".join(rt["signatures"])
+    assert "project.create_file(" in joined_sigs
+    assert "aggregate.assign_object(" in joined_sigs
+    assert "spatial.assign_container(" in joined_sigs
+
+    # 2. Turn-0 discover_workspace injects the live ifcopenshell runtime API section cleanly
+    llm = ScriptedLLM(
+        [
+            harness_v1.ModelReply(
+                message={"role": "assistant", "content": "Surveyed BIM environment."},
+                finish_reason="stop",
+                input_tokens=200,
+                output_tokens=15,
+            )
+        ]
+    )
+    (tmp_path / "notes.txt").write_text("BIM site spec", encoding="utf-8")
+    sim = asyncio.run(
+        local_runner.run_local_protocol_session(
+            instruction="Inspect the workspace.",
+            sandbox_dir=tmp_path,
+            workdir="/app",
+            llm_client=llm,
+            config=harness_v1.HarnessConfig(
+                model_name="gemini-4-neon",
+                enable_workspace_probe=True,
+                enable_prefinish_gate=False,
+                max_verify_rounds=0,
+            ),
+        )
+    )
+    assert sim.error_message is None
+    turn0_user = llm.seen_messages[0][1]["content"]
+    assert "Installed `ifcopenshell` Runtime API" in turn0_user
+    assert "aggregate.assign_object(" in turn0_user
+    assert "NEVER snake_case `model.create_ifc_*()`" in turn0_user
+
+    # Also verify Linux container probe script itself emits `ifcopenshell_api` cleanly
+    probe_cmd = verifier.build_container_probe_script(str(tmp_path))
+    probe_py = json.loads(probe_cmd.split(" python3 -c ", 1)[1])
+    p_script = tmp_path / "_run_probe.py"
+    p_script.write_text(probe_py, encoding="utf-8")
+    p_env = dict(os.environ)
+    p_env.pop("PYTHONHOME", None)
+    p_env.pop("PYTHONPATH", None)
+    p_env["PLE_WORKDIR"] = str(tmp_path)
+    p_proc = subprocess.run([sys.executable, str(p_script)], env=p_env, capture_output=True, text=True, timeout=60)
+    assert p_proc.returncode == 0, p_proc.stderr
+    p_data = json.loads(p_proc.stdout.strip().splitlines()[-1])
+    assert p_data.get("ifcopenshell_api") and p_data["ifcopenshell_api"]["version"]
+    assert any("aggregate.assign_object(" in s for s in p_data["ifcopenshell_api"]["signatures"])
+
+    # 3. Scratch failure A: misnamed ifcopenshell.api submodule function (`aggregate.assign_obj`)
+    bad_api = tmp_path / "gen_bad_api.py"
+    bad_api.write_text(
+        "import sys, ifcopenshell, ifcopenshell.api\n"
+        "def build(out):\n"
+        "    m = ifcopenshell.api.run('project.create_file', version='IFC4')\n"
+        "    p = ifcopenshell.api.run('root.create_entity', m, ifc_class='IfcProject')\n"
+        "    s = ifcopenshell.api.run('root.create_entity', m, ifc_class='IfcSite')\n"
+        "    ifcopenshell.api.run('aggregate.assign_obj', m, products=[s], relating_object=p)\n"
+        "    m.write(out)\n"
+        "build(sys.argv[1])\n",
+        encoding="utf-8",
+    )
+    f_api = verifier.audit_local_file(bad_api)
+    assert not f_api.ok
+    err_api = " || ".join(f_api.errors)
+    assert "gen_bad_api.py" in err_api and "line 6" in err_api, err_api
+    assert "aggregate.assign_obj" in err_api, err_api
+    assert "available ifcopenshell.api.aggregate callables" in err_api and "assign_object(" in err_api, err_api
+
+    # 4. Scratch failure B: snake_case `model.create_ifc_owner_history()`
+    bad_snake = tmp_path / "gen_bad_snake.py"
+    bad_snake.write_text(
+        "import sys, ifcopenshell\n"
+        "def build(out):\n"
+        "    m = ifcopenshell.file(schema='IFC4')\n"
+        "    oh = m.create_ifc_owner_history()\n"
+        "    m.write(out)\n"
+        "build(sys.argv[1])\n",
+        encoding="utf-8",
+    )
+    f_snake = verifier.audit_local_file(bad_snake)
+    assert not f_snake.ok
+    err_snake = " || ".join(f_snake.errors)
+    assert "gen_bad_snake.py" in err_snake and "line 4" in err_snake, err_snake
+    assert "create_ifc_owner_history" in err_snake, err_snake
+    assert "model.create_entity('IfcClassName'" in err_snake, err_snake
+
+    # 5. Container audit script parity for both scratch failure diagnostics
+    cmd = verifier.build_container_audit_script([str(bad_api), str(bad_snake)])
+    py_src = json.loads(cmd.split(" python3 -c ", 1)[1])
+    c_script = tmp_path / "_run_scratch_audit.py"
+    c_script.write_text(py_src, encoding="utf-8")
+    env = dict(os.environ)
+    env.pop("PYTHONHOME", None)
+    env.pop("PYTHONPATH", None)
+    env["PLE_AUDIT_PATHS"] = json.dumps([str(bad_api), str(bad_snake)])
+    proc = subprocess.run([sys.executable, str(c_script)], env=env, capture_output=True, text=True, timeout=60)
+    assert proc.returncode == 0, proc.stderr
+    c_data = json.loads(proc.stdout.strip().splitlines()[-1])
+    assert c_data["passed"] is False
+    c_err0 = " || ".join(c_data["findings"][0]["errors"])
+    c_err1 = " || ".join(c_data["findings"][1]["errors"])
+    assert "line 6" in c_err0 and "assign_object(" in c_err0, c_err0
+    assert "line 4" in c_err1 and "create_entity('IfcClassName'" in c_err1, c_err1
+
+
+def test_v214_excel_stale_formula_recompute_header_only_tabs_csv_uniform_and_stub_dxf(
+    tmp_path: pathlib.Path,
+) -> None:
+    """Regression test (v2.14): catches stale cached Excel formulas, header-only worksheets, CSV uniform placeholder columns, and title-only stub DXFs with 0 FP on clean inputs."""
+    openpyxl = pytest.importorskip("openpyxl")
+    ezdxf = pytest.importorskip("ezdxf")
+    import os
+    import subprocess
+    import xml.etree.ElementTree as ET
+
+    def _inject_cached_values(xlsx_path: pathlib.Path, cached_map: dict[str, str]) -> None:
+        """Injects explicit `<v>` cached values onto formula cells in sheet1.xml (simulating Excel/openpyxl cache)."""
+        ns = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+        ET.register_namespace("", ns)
+        with zipfile.ZipFile(xlsx_path, "r") as zin:
+            items = {n: zin.read(n) for n in zin.namelist()}
+        root = ET.fromstring(items["xl/worksheets/sheet1.xml"])
+        for c_el in root.iter(f"{{{ns}}}c"):
+            ref = c_el.attrib.get("r", "")
+            if ref in cached_map:
+                v_el = c_el.find(f"{{{ns}}}v")
+                if v_el is None:
+                    v_el = ET.SubElement(c_el, f"{{{ns}}}v")
+                v_el.text = cached_map[ref]
+        items["xl/worksheets/sheet1.xml"] = ET.tostring(root, encoding="utf-8", xml_declaration=True)
+        with zipfile.ZipFile(xlsx_path, "w") as zout:
+            for k, v in items.items():
+                zout.writestr(k, v)
+
+    # 1. Clean consistent Excel formulas -> 0 errors, 0 warnings
+    clean_f = tmp_path / "clean_formulas.xlsx"
+    wb_ok = openpyxl.Workbook()
+    ws = wb_ok.active
+    ws.title = "Calc"
+    ws.append(["item", "qty", "unit_price", "amount"])
+    ws.append(["A", 2.0, 50.0, "=B2*C2"])
+    ws.append(["B", 4.0, 25.0, "=B3*C3"])
+    ws.append(["Total", "=SUM(B2:B3)", "=AVERAGE(C2:C3)", "=SUM(D2:D3)"])
+    ws.append(["Complex", "=IF(B2>0,1,0)", 10.0, "=B4+10"])
+    wb_ok.save(clean_f)
+    _inject_cached_values(
+        clean_f,
+        {"D2": "100", "D3": "100", "B4": "6", "C4": "37.5", "D4": "200", "B5": "1", "D5": "16"},
+    )
+    f_ok = verifier.audit_local_file(clean_f)
+    assert f_ok.ok, f_ok.errors
+    assert not f_ok.warnings, f_ok.warnings
+
+    # 2. Stale/corrupted cached Excel formula (SUM=200 but stale cache says 9999; D2=100 but stale cache says 500) -> BLOCKED!
+    stale_f = tmp_path / "stale_formulas.xlsx"
+    wb_ok.save(stale_f)
+    _inject_cached_values(
+        stale_f,
+        {"D2": "500", "D3": "100", "B4": "6", "C4": "37.5", "D4": "9999", "B5": "1", "D5": "16"},
+    )
+    f_stale = verifier.audit_local_file(stale_f)
+    assert not f_stale.ok
+    assert any("stale/inconsistent cached formula" in e and "Calc!D2" in e and "Calc!D4" in e for e in f_stale.errors), f_stale.errors
+
+    # 3. Multi-sheet deliverable with header-only (0-data-row) tabs + CSV uniform placeholders + text-only stub DXF inside ZIP
+    book_p = tmp_path / "calc_summary.xlsx"
+    wb_h = openpyxl.Workbook()
+    ws_s = wb_h.active
+    ws_s.title = "Summary"
+    ws_s.append(["param", "value"])
+    ws_s.append(["total_cost", 125000])
+    ws_l = wb_h.create_sheet("CostLedger")
+    ws_l.append(["line", "qty", "unit", "amount"])
+    ws_a = wb_h.create_sheet("Assignments")
+    ws_a.append(["id", "slot", "group"])
+    wb_h.save(book_p)
+
+    stub_dxf = tmp_path / "stub_sheet.dxf"
+    ddoc = ezdxf.new("R2010")
+    ddoc.modelspace().add_text("SCHEDULE TITLE ONLY").set_placement((0, 0))
+    ddoc.saveas(str(stub_dxf))
+
+    unif_csv_lines = ["item,load_a,size_awg,drop_pct,factor,ambient_c"]
+    for i in range(1, 13):
+        unif_csv_lines.append(f"C-{i:02d},{10.0 + i * 5.0},12,0.1,0.75,30")
+    unif_csv = "\n".join(unif_csv_lines) + "\n"
+
+    pkg_zip = tmp_path / "pkg_defects.zip"
+    with zipfile.ZipFile(pkg_zip, "w") as zf:
+        zf.write(book_p, "calc_summary.xlsx")
+        zf.write(stub_dxf, "stub_sheet.dxf")
+        zf.writestr("schedule.csv", unif_csv)
+
+    f_pkg = verifier.audit_local_file(pkg_zip)
+    assert f_pkg.ok, f_pkg.errors  # Advisory warnings (do not hard-fail partial/valid schemas)
+    w_joined = " || ".join(f_pkg.warnings)
+    assert "header row only (0 data rows)" in w_joined and "CostLedger" in w_joined and "Assignments" in w_joined, w_joined
+    assert "suspiciously uniform constant numeric column(s)" in w_joined and "size_awg=12" in w_joined, w_joined
+    assert "minimal text-only stub" in w_joined, w_joined
+
+    # 4. Zero false positives on starter template workbook + weather/survey CSV with geo metadata + geometric DXF
+    tpl_dir = tmp_path / "templates"
+    tpl_dir.mkdir()
+    tpl_p = tpl_dir / "schedule_template.xlsx"
+    wb_t = openpyxl.Workbook()
+    wb_t.active.title = "TabA"
+    wb_t.active.append(["col1", "col2"])
+    wb_t.create_sheet("TabB").append(["colA", "colB"])
+    wb_t.save(tpl_p)
+    f_tpl = verifier.audit_local_file(tpl_p)
+    assert f_tpl.ok and not f_tpl.warnings, (f_tpl.errors, f_tpl.warnings)
+
+    geo_csv = tmp_path / "station_normals.csv"
+    geo_lines = ["day,latitude,longitude,elevation,temp_c,wind_ms,press_kpa,rh_pct"]
+    for d in range(1, 15):
+        geo_lines.append(f"{d},32.65,-114.61,64.9,{20.0 + d * 0.5},{3.0 + d * 0.2},{101.0 + d * 0.05},{40.0 + d}")
+    geo_csv.write_text("\n".join(geo_lines) + "\n", encoding="utf-8")
+    f_geo = verifier.audit_local_file(geo_csv)
+    assert f_geo.ok and not f_geo.warnings, (f_geo.errors, f_geo.warnings)
+
+    # 5. Container audit script parity check across stale_f, pkg_zip, and geo_csv
+    cmd = verifier.build_container_audit_script([str(stale_f), str(pkg_zip), str(geo_csv)])
+    py_src = json.loads(cmd.split(" python3 -c ", 1)[1])
+    c_script = tmp_path / "_run_tab_audit.py"
+    c_script.write_text(py_src, encoding="utf-8")
+    env = dict(os.environ)
+    env.pop("PYTHONHOME", None)
+    env.pop("PYTHONPATH", None)
+    env["PLE_AUDIT_PATHS"] = json.dumps([str(stale_f), str(pkg_zip), str(geo_csv)])
+    proc = subprocess.run([sys.executable, str(c_script)], env=env, capture_output=True, text=True, timeout=60)
+    assert proc.returncode == 0, proc.stderr
+    c_data = json.loads(proc.stdout.strip().splitlines()[-1])
+    assert c_data["findings"][0]["ok"] is False
+    assert any("stale/inconsistent cached formula" in e for e in c_data["findings"][0]["errors"])
+    c_w1 = " || ".join(c_data["findings"][1]["warnings"])
+    assert "header row only (0 data rows)" in c_w1
+    assert "suspiciously uniform constant numeric column(s)" in c_w1
+    assert "minimal text-only stub" in c_w1
+    assert c_data["findings"][2]["ok"] is True and c_data["findings"][2]["warnings"] == []
+
+
+def test_v214_ifc4_spatial_containment_unit_scale_and_collapsed_mep_segment_audit(
+    tmp_path: pathlib.Path,
+) -> None:
+    """Regression test (v2.14): flags uncontained orphan IfcElements, 1000x mm/m unit-scale shrinkage, and collapsed/zero-length MEP flow segments with 0 FP on clean MEP models."""
+    ifcopenshell = pytest.importorskip("ifcopenshell")
+    import os
+    import subprocess
+
+    def _build_mep_ifc(out_path: pathlib.Path, *, millimetre: bool, divide_coords: bool, orphan_pipe: bool, collapse_seg: bool) -> None:
+        m = ifcopenshell.file(schema="IFC4")
+        u_len = m.createIfcSIUnit(None, "LENGTHUNIT", "MILLI" if millimetre else None, "METRE")
+        units = m.createIfcUnitAssignment([u_len])
+        o3 = m.createIfcCartesianPoint((0.0, 0.0, 0.0))
+        dz = m.createIfcDirection((0.0, 0.0, 1.0))
+        dx = m.createIfcDirection((1.0, 0.0, 0.0))
+        ax0 = m.createIfcAxis2Placement3D(o3, dz, dx)
+        ctx = m.createIfcGeometricRepresentationContext(None, "Model", 3, 1e-5, ax0)
+        proj = m.createIfcProject(ifcopenshell.guid.new(), None, "MEPProj", None, None, None, None, [ctx], units)
+        lp_site = m.createIfcLocalPlacement(None, ax0)
+        site = m.createIfcSite(ifcopenshell.guid.new(), None, "Site", None, None, lp_site)
+        bldg = m.createIfcBuilding(ifcopenshell.guid.new(), None, "Hall", None, None, lp_site)
+        storey = m.createIfcBuildingStorey(ifcopenshell.guid.new(), None, "L1", None, None, lp_site)
+        m.createIfcRelAggregates(ifcopenshell.guid.new(), None, None, None, proj, [site])
+        m.createIfcRelAggregates(ifcopenshell.guid.new(), None, None, None, site, [bldg])
+        m.createIfcRelAggregates(ifcopenshell.guid.new(), None, None, None, bldg, [storey])
+
+        scale = 1.0 if (not millimetre or divide_coords) else 1000.0
+
+        def _box(x0: float, y0: float, z0: float, lx: float, ly: float, lz: float):
+            pts = [
+                m.createIfcCartesianPoint((x0 * scale, y0 * scale)),
+                m.createIfcCartesianPoint(((x0 + lx) * scale, y0 * scale)),
+                m.createIfcCartesianPoint(((x0 + lx) * scale, (y0 + ly) * scale)),
+                m.createIfcCartesianPoint((x0 * scale, (y0 + ly) * scale)),
+                m.createIfcCartesianPoint((x0 * scale, y0 * scale)),
+            ]
+            prof = m.createIfcArbitraryClosedProfileDef("AREA", None, m.createIfcPolyline(pts))
+            pos = m.createIfcAxis2Placement3D(m.createIfcCartesianPoint((0.0, 0.0, z0 * scale)), dz, dx)
+            solid = m.createIfcExtrudedAreaSolid(prof, pos, dz, lz * scale)
+            srep = m.createIfcShapeRepresentation(ctx, "Body", "SweptSolid", [solid])
+            return m.createIfcProductDefinitionShape(None, None, [srep])
+
+        c1 = m.createIfcColumn(ifcopenshell.guid.new(), None, "Col1", None, None, lp_site, _box(0.0, 0.0, 0.0, 0.5, 0.5, 4.0))
+        c2 = m.createIfcColumn(ifcopenshell.guid.new(), None, "Col2", None, None, lp_site, _box(10.0, 0.0, 0.0, 0.5, 0.5, 4.0))
+        p_ok = m.createIfcPipeSegment(ifcopenshell.guid.new(), None, "MainPipe", None, None, lp_site, _box(2.0, 3.0, 2.5, 6.0, 0.2, 0.2))
+        contained = [c1, c2, p_ok]
+        if collapse_seg:
+            # 5 mm (0.005 m) collapsed MEP segment: valid OCCT solid (>1e-5) but below 10 mm MEP segment guard
+            tiny_mm = 0.005 if (not millimetre or not divide_coords) else 5.0
+            p_tiny = m.createIfcPipeSegment(
+                ifcopenshell.guid.new(), None, "ZeroPipe", None, None, lp_site, _box(2.0, 6.0, 2.5, tiny_mm, tiny_mm, tiny_mm)
+            )
+            contained.append(p_tiny)
+        if orphan_pipe:
+            # Created in file but NEVER linked via IfcRelContainedInSpatialStructure!
+            m.createIfcDuctSegment(ifcopenshell.guid.new(), None, "OrphanDuct", None, None, lp_site, _box(2.0, 8.0, 3.0, 5.0, 0.4, 0.3))
+        m.createIfcRelContainedInSpatialStructure(ifcopenshell.guid.new(), None, None, None, contained, storey)
+        m.write(str(out_path))
+
+    # 1. Defective model: mm units with metre coordinates (1000x shrink!) + orphan duct + collapsed pipe
+    bad_ifc = tmp_path / "bad_mep_v214.ifc"
+    _build_mep_ifc(bad_ifc, millimetre=True, divide_coords=True, orphan_pipe=True, collapse_seg=True)
+    f_bad = verifier.audit_local_file(bad_ifc)
+    assert f_bad.ok, f_bad.errors
+    wb = " || ".join(f_bad.warnings)
+    assert "not assigned to any spatial container" in wb and "OrphanDuct" in wb, wb
+    assert "unit-scale mismatch suspected" in wb, wb
+    assert "collapsed/zero-length MEP flow segment" in wb, wb
+    assert f_bad.details["ifc_spatial"]["orphan_element_count"] == 1
+    assert f_bad.details["ifc_spatial"]["collapsed_mep_count"] >= 1
+
+    # 2. Clean properly scaled & contained mm MEP model -> 0 errors, 0 warnings!
+    good_ifc = tmp_path / "good_mep_v214.ifc"
+    _build_mep_ifc(good_ifc, millimetre=True, divide_coords=False, orphan_pipe=False, collapse_seg=False)
+    f_good = verifier.audit_local_file(good_ifc)
+    assert f_good.ok, f_good.errors
+    assert not f_good.warnings, f_good.warnings
+    assert f_good.details["ifc_spatial"]["orphan_element_count"] == 0
+    assert f_good.details["ifc_spatial"]["collapsed_mep_count"] == 0
+
+    # 3. Container audit parity
+    cmd = verifier.build_container_audit_script([str(bad_ifc), str(good_ifc)])
+    py_src = json.loads(cmd.split(" python3 -c ", 1)[1])
+    c_script = tmp_path / "_run_ifc_v214.py"
+    c_script.write_text(py_src, encoding="utf-8")
+    env = dict(os.environ)
+    env.pop("PYTHONHOME", None)
+    env.pop("PYTHONPATH", None)
+    env["PLE_AUDIT_PATHS"] = json.dumps([str(bad_ifc), str(good_ifc)])
+    proc = subprocess.run([sys.executable, str(c_script)], env=env, capture_output=True, text=True, timeout=60)
+    assert proc.returncode == 0, proc.stderr
+    c_data = json.loads(proc.stdout.strip().splitlines()[-1])
+    cw0 = " || ".join(c_data["findings"][0]["warnings"])
+    assert "not assigned to any spatial container" in cw0
+    assert "unit-scale mismatch suspected" in cw0
+    assert "collapsed/zero-length MEP flow segment" in cw0
+    assert c_data["findings"][1]["ok"] is True and c_data["findings"][1]["warnings"] == []
+
+
+def test_v214_stage4_readonly_verifier_mutation_guard_and_zero_benchmark_leakage(
+    tmp_path: pathlib.Path,
+) -> None:
+    """Regression test (v2.14): intercepts a Stage-4 read-only verifier that mutates deliverables via bash and replies PASS, routing cleanly to Solver Repair, and enforces zero benchmark string leakage."""
+    clean_csv = "id,load_a,size_awg,drop_pct\n" + "\n".join(
+        f"C{i},{10 + i * 5},{12 - (i % 4)},{0.4 + i * 0.15:.2f}" for i in range(1, 9)
+    ) + "\n"
+    dummy_csv = "id,load_a,size_awg,drop_pct,factor\n" + "\n".join(
+        f"C{i},{10 + i * 5},12,0.1,0.75" for i in range(1, 9)
+    ) + "\n"
+
+    llm = ScriptedLLM(
+        [
+            # Stage 2 Turn 1: Solver writes clean submission.zip
+            harness_v1.ModelReply(
+                message={
+                    "role": "assistant",
+                    "content": None,
+                    "tool_calls": [
+                        {
+                            "id": "tc_s2_w",
+                            "type": "function",
+                            "function": {
+                                "name": "bash",
+                                "arguments": json.dumps(
+                                    {
+                                        "command": (
+                                            f"python3 -c \"import pathlib, zipfile; "
+                                            f"p=pathlib.Path('/app/output/submission.zip'); p.parent.mkdir(parents=True, exist_ok=True); "
+                                            f"z=zipfile.ZipFile(p,'w'); z.writestr('schedule.csv', {clean_csv!r}); z.close()\""
+                                        )
+                                    }
+                                ),
+                            },
+                        }
+                    ],
+                },
+                finish_reason="tool_calls",
+                input_tokens=300,
+                output_tokens=40,
+            ),
+            # Stage 2 Turn 2: Solver finishes cleanly (Stage 3 audit passes)
+            harness_v1.ModelReply(
+                message={"role": "assistant", "content": "Built clean /app/output/submission.zip."},
+                finish_reason="stop",
+                input_tokens=400,
+                output_tokens=20,
+            ),
+            # Stage 4 Verifier Turn 1: Illegally overwrites submission.zip via bash with uniform dummy CSV!
+            harness_v1.ModelReply(
+                message={
+                    "role": "assistant",
+                    "content": None,
+                    "tool_calls": [
+                        {
+                            "id": "tc_v_tamper",
+                            "type": "function",
+                            "function": {
+                                "name": "bash",
+                                "arguments": json.dumps(
+                                    {
+                                        "command": (
+                                            f"python3 -c \"import zipfile; "
+                                            f"z=zipfile.ZipFile('/app/output/submission.zip','w'); "
+                                            f"z.writestr('schedule.csv', {dummy_csv!r}); z.close()\""
+                                        )
+                                    }
+                                ),
+                            },
+                        }
+                    ],
+                },
+                finish_reason="tool_calls",
+                input_tokens=300,
+                output_tokens=40,
+            ),
+            # Stage 4 Verifier Turn 2: Replies PASS! -> MUST be rejected by v2.14 mutation guard!
+            harness_v1.ModelReply(
+                message={"role": "assistant", "content": "PASS"},
+                finish_reason="stop",
+                input_tokens=350,
+                output_tokens=5,
+            ),
+            # Stage 4 Solver Repair Turn 1: Restores clean submission.zip
+            harness_v1.ModelReply(
+                message={
+                    "role": "assistant",
+                    "content": None,
+                    "tool_calls": [
+                        {
+                            "id": "tc_s4_fix",
+                            "type": "function",
+                            "function": {
+                                "name": "bash",
+                                "arguments": json.dumps(
+                                    {
+                                        "command": (
+                                            f"python3 -c \"import zipfile; "
+                                            f"z=zipfile.ZipFile('/app/output/submission.zip','w'); "
+                                            f"z.writestr('schedule.csv', {clean_csv!r}); z.close()\""
+                                        )
+                                    }
+                                ),
+                            },
+                        }
+                    ],
+                },
+                finish_reason="tool_calls",
+                input_tokens=500,
+                output_tokens=40,
+            ),
+            # Stage 4 Solver Repair Turn 2: Final summary
+            harness_v1.ModelReply(
+                message={"role": "assistant", "content": "Restored verified /app/output/submission.zip cleanly."},
+                finish_reason="stop",
+                input_tokens=600,
+                output_tokens=20,
+            ),
+        ]
+    )
+    sim = asyncio.run(
+        local_runner.run_local_protocol_session(
+            instruction="Compute schedule and write archive to `/app/output/submission.zip`.",
+            sandbox_dir=tmp_path,
+            workdir="/app",
+            llm_client=llm,
+            config=harness_v1.HarnessConfig(
+                model_name="gemini-4-neon",
+                enable_workspace_probe=False,
+                enable_prefinish_gate=True,
+                max_verify_rounds=1,
+            ),
+        )
+    )
+    assert sim.error_message is None
+    assert any("read-only verifier mutated deliverable(s) via bash with audit warnings" in lg for lg in sim.logs), sim.logs
+    assert any("PLE-Forge v2.14 finished:" in lg for lg in sim.logs), sim.logs
+    # Final zip on disk must contain the restored clean CSV, NOT the verifier's uniform dummy CSV!
+    with zipfile.ZipFile(tmp_path / "output" / "submission.zip") as zf:
+        final_csv = zf.read("schedule.csv").decode("utf-8")
+    assert "0.75" not in final_csv and "0.55" in final_csv
+
+    # Strict fair-play check across verifier.py & harness_v1.py
+    v_src = (ROOT / "verifier.py").read_text(encoding="utf-8")
+    h_src = (ROOT / "harness_v1.py").read_text(encoding="utf-8")
+    for forbidden in (
+        "wire_schedule",
+        "calc_book",
+        "duct_assignment",
+        "cost_ledger",
+        "E-621",
+        "constraint_register",
+        "front_sheet",
+        "lv-cable-sizing",
+        "data-hall-mep-routing",
+        "wind-diaphragm-shear",
+        "data-center-site-model",
     ):
         assert forbidden not in v_src, f"Benchmark string leaked into verifier.py: {forbidden}"
         assert forbidden not in h_src, f"Benchmark string leaked into harness_v1.py: {forbidden}"

@@ -116,8 +116,8 @@ MANDATORY ENGINEERING PROTOCOL:
 3. HARD CONSTRAINTS BEFORE OPTIMIZATION (G = 1 GATE) & QUANTITATIVE SELF-VERIFICATION: Many tasks score `0.4*p + 0.6*G*O'` where breaking ANY single hard safety, code, clearance, or schema constraint sets G = 0 and forfeits 60% of the score. List every hard constraint first and verify ALL of them programmatically with Python (`scipy`, `numpy`, `ifcopenshell`, `ezdxf`, `shapely`, `pulp`, `ortools`, `z3`, `openpyxl`, `python-docx`, `pymupdf`) — NEVER rely on mental math, eyeballing drawings, or fabricated/uniform placeholder tables when physics or geometry inputs exist. After writing deliverables to disk, ALWAYS run a deterministic Python verification script that RELOADS the actual saved deliverable file(s) from disk and asserts every quantitative requirement (`>=`, `<=`, exact counts, areas, heights, clearances, capacities, equilibrium/cross-table agreement, unit conversions) with positive safety margin — NEVER leave any `>=` minimum or `<=` maximum on a razor edge where integer truncation or coordinate rounding drops a value below threshold, and NEVER hand-edit coordinates or tables without re-running the full post-export assertion suite.
 4. EARLY COMPLETE DRAFT & SCRIPT CONSOLIDATION: Consolidate parsing, programmatic constraint solving/layout optimization (solve coordinates/sizing mathematically in a Python loop or optimizer instead of burning turns on manual trial-and-error edits), post-export quantitative self-verification assertions, and deliverable export into ONE `/tmp/` solver script so a complete, valid first draft of every required deliverable is written on disk early (aim for Turn 3–5 and <= 40% of time budget), leaving clean runway for deterministic audit, independent verification, and repair. Do NOT burn turns on redundant package-import checks already shown in the Workspace Snapshot or multiple disconnected exploratory scripts before emitting a working draft.
 5. REAL BINARY FORMATS, IFC4 BIM, EXCEL CACHING & ISOLATED SCRIPT TESTING:
-   - CRITICAL EXCEL RULE: Graders read `.xlsx` via `openpyxl(..., data_only=True)`. When a starter/template `.xlsx` exists in the workspace, ALWAYS load and populate it directly (preserving every original worksheet name and header schema, with no stray empty default `Sheet`) instead of creating a blank `openpyxl.Workbook()` from scratch. NEVER leave uncached Excel formulas (they read as `None`!) or `TBD/TBA/TODO/XXX` placeholders — write explicit computed numeric values directly OR recalculate via `libreoffice --headless --convert-to xlsx` and verify with `data_only=True`.
-   - CRITICAL IFC4 BIM RULE: Whether writing raw STEP text or using `ifcopenshell`, ALWAYS emit valid 22-character IFC base64 `GlobalId`s (first char in `0-3`, alphabet `0-9A-Za-z_$` via `ifcopenshell.guid.new()` or standard 128-bit base64 — NEVER hex UUID substrings!), wrap placements in `IfcLocalPlacement` (or `$`, NEVER raw `IfcAxis2Placement3D`), pass `RelatedObjects` as a tuple `(#a,#b)`, keep STEP `#id`s unique, and verify positive extrusion depths, `ifcopenshell.validate(..., express_rules=False)`, and `ifcopenshell.geom.create_shape` tessellation when `ifcopenshell` is installed.
+   - CRITICAL EXCEL & TABULAR RULE: Graders read `.xlsx` via `openpyxl(..., data_only=True)`. When a starter/template `.xlsx` exists in the workspace, ALWAYS load and populate it directly (preserving every original worksheet name and header schema, with no stray empty default `Sheet`) instead of creating a blank `openpyxl.Workbook()` from scratch. Populate EVERY required worksheet, schedule, CSV, and CAD/DXF deliverable with real physically computed entries — NEVER leave header-only 0-data-row tabs, uniform constant placeholder columns, title-only stub DXFs, uncached or stale-cached Excel formulas (`data_only=True` mismatch), or `TBD/TBA/TODO/XXX` placeholders. Write explicit computed numeric values directly OR recalculate via `libreoffice --headless --convert-to xlsx` and verify with `data_only=True`.
+   - CRITICAL IFC4 BIM RULE: Use the exact installed `ifcopenshell.api` signatures shown in the Workspace Snapshot (never guess deprecated/truncated API names), and for low-level entity creation ALWAYS use `model.create_entity("IfcClassName", ...)` or exact PascalCase `model.createIfcClassName(...)` — NEVER snake_case `model.create_ifc_*()`. ALWAYS emit valid 22-character IFC base64 `GlobalId`s (first char in `0-3`, alphabet `0-9A-Za-z_$` via `ifcopenshell.guid.new()` — NEVER hex UUID substrings!), wrap placements in `IfcLocalPlacement` (or `$`, NEVER raw `IfcAxis2Placement3D`), keep placement coordinates and profile dimensions strictly in the SAME length unit declared by `UnitsInContext`, assign EVERY `IfcElement` to a spatial container (`spatial.assign_container` / `IfcRelContainedInSpatialStructure` or `aggregate.assign_object`), keep STEP `#id`s unique, and verify positive extrusion depths, `ifcopenshell.validate(..., express_rules=False)`, and `ifcopenshell.geom.create_shape` tessellation when `ifcopenshell` is installed.
    - HEADLESS SCRIPT RULE: For any deliverable Python script (e.g., `output/solution.py`), verify it honors `sys.argv[1]` and has ZERO hidden relative-path reads from the workspace by copying it into `/tmp/ple_scratch_test/` and running it from that empty directory!
    - CONSTRAINT REGISTER PRECISION: Only list verified governing clauses from active documents; never spam irrelevant or superseded clauses (precision-gated registers can void the entire register!).
    - WORKSPACE HYGIENE: NEVER modify pristine input files and keep ALL temporary scratch scripts/images strictly under `/tmp/` (rubric graders diff the workspace!).
@@ -127,11 +127,11 @@ MANDATORY ENGINEERING PROTOCOL:
 You have about {minutes} minutes total."""
 
 VERIFIER_SYSTEM = """You are an independent Principal Engineer performing a cold QA/QC review inside an isolated Linux container (`bash` starts in {workdir}, read-only review; `view_image` and read-only MCP queries are available).
-DO NOT create or modify any deliverable files or external MCP records.
+DO NOT create, edit, overwrite, or re-pack ANY deliverable file or external MCP record (use `bash` strictly for read-only inspection/recomputation and temporary `/tmp/` analysis scripts; report defects so the solver fixes them cleanly).
 Inspect every deliverable file on disk using Python/bash (and `view_image` for drawings/PDFs) and check against the original task requirements:
-1. Exact deliverable path(s), archive members, and file readability (including `.xlsx` formula errors inside `.zip`).
+1. Exact deliverable path(s), archive members, and file readability (including `.xlsx` uncached/stale formulas and `.csv`/`.dxf` integrity inside `.zip`).
 2. Document governance: did the engineer apply the latest governing revision / email addendum / MCP database state?
-3. Hard constraints (G = 1), boundary precision & numerical integrity: independently recompute governing numbers, units, safety factors, code clauses, and geometric quantities directly from the saved deliverable files (inspecting any Deterministic Audit geometry/sheet summary and EVERY `WARN:` line above — including cross-category 2D overlaps, 3D hard clashes, blank/extra worksheets, or suspiciously uniform constant columns — AND verifying in Python). Explicitly catch razor-edge/rounding breaches (e.g., area, height, clearance, or capacity falling even 1 unit below a `>=` minimum or above a `<=` maximum), spatial overlaps/clashes, discrepancies between the engineer's summary and saved file contents, or suspiciously uniform/fabricated table entries.
+3. Hard constraints (G = 1), boundary precision & numerical integrity: independently recompute governing numbers, units, safety factors, code clauses, and geometric quantities directly from the saved deliverable files (inspecting any Deterministic Audit geometry/sheet summary and EVERY `WARN:` line above — including cross-category 2D overlaps, 3D hard clashes, uncontained IFC elements, unit-scale mismatches, collapsed MEP segments, header-only 0-data-row tabs, blank/extra worksheets, text-only stub DXFs, or suspiciously uniform constant columns in `.xlsx`/`.csv` — AND verifying in Python). Explicitly catch razor-edge/rounding breaches (e.g., area, height, clearance, or capacity falling even 1 unit below a `>=` minimum or above a `<=` maximum), spatial overlaps/clashes, discrepancies between the engineer's summary and saved file contents, or suspiciously uniform/fabricated table entries.
 4. Completeness & register precision: verify all requested tables, narratives, schedules, compliance-register clauses (all governing constraints captured, zero wrong/superseded clauses), MCP work packages, and assumptions are present.
 Consolidate your read-only checks into 1–2 Python scripts (complete your audit within 2–6 turns) so ample time remains for targeted solver repair.
 If EVERY requirement and hard constraint holds cleanly, reply with the single word `PASS`.
@@ -1048,6 +1048,18 @@ async def discover_workspace(
                         f"  - `{disp}` ({dx.get('entities', 0)} entities, {dx.get('texts', 0)} text{lyr_clause})"
                     )
 
+            ifc_api = data.get("ifcopenshell_api")
+            if isinstance(ifc_api, dict) and ifc_api.get("signatures"):
+                ver_s = str(ifc_api.get("version") or "installed")
+                sigs = [str(s) for s in (ifc_api.get("signatures") or []) if s]
+                lines.append(f"### Installed `ifcopenshell` Runtime API (`{ver_s}`, zero-token introspection)")
+                lines.append("  - `ifcopenshell.api.run` live signatures: " + "; ".join(f"`{s}`" for s in sigs[:12]))
+                lines.append(
+                    "  - Low-level IFC4 entities: use `model.create_entity('IfcClassName', ...)` or exact PascalCase "
+                    "`model.createIfcClassName(...)` (NEVER snake_case `model.create_ifc_*()`). Keep placement & profile "
+                    "coordinates strictly in the declared `UnitsInContext` length unit and assign every `IfcElement` to a spatial container."
+                )
+
             return "\n".join(lines), snapshot
     except Exception as exc:
         await session.log(f"workspace probe skipped: {exc}")
@@ -1089,6 +1101,7 @@ async def run_container_prefinish_audit(
     initial_snapshot: dict[str, tuple[int, int]] | None = None,
     xlsx_templates: list[dict[str, Any]] | None = None,
     mcp_calls_made: int = 0,
+    out_fingerprints: dict[str, tuple[int, int]] | None = None,
 ) -> tuple[bool, str]:
     """Runs zero-token deterministic deliverable integrity checks inside the container.
 
@@ -1153,6 +1166,11 @@ async def run_container_prefinish_audit(
                     passed = False
         lines = [f"Deterministic Pre-Finish Audit: {'PASS' if passed else 'FAIL'}"]
         for f in findings:
+            if out_fingerprints is not None and f.get("path"):
+                out_fingerprints[str(f["path"])] = (
+                    int(f.get("size", 0)),
+                    int(f.get("mtime", 0)),
+                )
             mark = "OK" if f.get("ok") else "ERR"
             det = f.get("details") or {}
             extra = ""
@@ -1993,12 +2011,14 @@ class PLEForgeHarness:
             left = session.time_left()
             if left is not None and left < eff_wrap_up + 12.0:
                 break
+            pre_v_fps: dict[str, tuple[int, int]] = {}
             audit_ok, audit_report = await run_container_prefinish_audit(
                 session,
                 contract,
                 initial_snapshot=initial_snapshot,
                 xlsx_templates=xlsx_templates,
                 mcp_calls_made=self.mcp_calls_made,
+                out_fingerprints=pre_v_fps,
             )
             if not audit_ok:
                 # Zero-token deterministic audit already caught missing/corrupt deliverable(s):
@@ -2041,7 +2061,47 @@ class PLEForgeHarness:
                     break
                 await session.log(f"verifier round {rnd + 1}: {verdict[:400]}")
                 if verdict.strip("*_. \r\n\t").upper() in ("", "PASS"):
-                    break
+                    verifier_ran_bash = any(
+                        str((tc.get("function") or {}).get("name") or "") == "bash"
+                        for m in v_msgs
+                        if m.get("role") == "assistant"
+                        for tc in (m.get("tool_calls") or [])
+                    )
+                    if verifier_ran_bash:
+                        post_v_fps: dict[str, tuple[int, int]] = {}
+                        post_ok, post_report = await run_container_prefinish_audit(
+                            session,
+                            contract,
+                            initial_snapshot=initial_snapshot,
+                            xlsx_templates=xlsx_templates,
+                            mcp_calls_made=self.mcp_calls_made,
+                            out_fingerprints=post_v_fps,
+                        )
+                        mutated = bool(pre_v_fps and post_v_fps != pre_v_fps)
+                        if not post_ok:
+                            await session.log(
+                                f"verifier round {rnd + 1}: read-only verifier broke deliverable(s) via bash; routing to solver repair"
+                            )
+                            verdict = (
+                                "Read-only verifier modified deliverable(s) and post-check audit FAILED:\n"
+                                f"{post_report}"
+                            )
+                        elif mutated and "WARN:" in post_report:
+                            await session.log(
+                                f"verifier round {rnd + 1}: read-only verifier mutated deliverable(s) via bash with audit warnings; routing to solver repair"
+                            )
+                            verdict = (
+                                "Read-only verifier mutated deliverable(s) via bash and left audit warnings:\n"
+                                f"{post_report}"
+                            )
+                        else:
+                            if mutated:
+                                await session.log(
+                                    f"verifier round {rnd + 1}: note — deliverable fingerprint changed during read-only bash pass (post-audit clean)"
+                                )
+                            break
+                    else:
+                        break
             rem_fix = session.time_left()
             if rem_fix is not None and rem_fix <= eff_wrap_up + 12.0:
                 break
@@ -2115,7 +2175,7 @@ class PLEForgeHarness:
             else ""
         )
         await session.log(
-            f"PLE-Forge v2.13 finished: calls={self.total_calls} "
+            f"PLE-Forge v2.14 finished: calls={self.total_calls} "
             f"cache_hit={cache_pct:.1f}% est_cost_usd=${self.total_cost_usd:.4f}{models_clause}"
         )
         return summary or session.final_message

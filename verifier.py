@@ -11,8 +11,11 @@ fingerprints or hardcodes any benchmark task.
 
 from __future__ import annotations
 
+import ast
 import csv
 import dataclasses
+import importlib
+import inspect
 import io
 import json
 import math
@@ -130,11 +133,33 @@ _XLSX_TEMPLATE_DIR_RE = re.compile(r"(?:^|[\\/])(?:templates?|starters?|forms?)(
 _XLSX_TEMPLATE_NAME_RE = re.compile(r"(?:^|[_\-\s])(template|blank|starter|form)(?:[_\-\s]|$)", re.I)
 _XLSX_ID_COL_RE = re.compile(
     r"^(?:id|no|num|number|index|idx|row|seq|phase|year|rev|revision|code|flag|status|"
-    r"type|class|tier|level|grade|item|line|sheet|zone|mark|tag)$"
+    r"type|class|tier|level|grade|item|line|sheet|zone|mark|tag|"
+    r"latitude|longitude|lat|lon|lng|elevation|altitude|hour|day|month|station)$"
     r"|(?:^|_)(?:id|no|idx|code|flag|phase|year|rev|num)$",
     re.I,
 )
 _XLSX_DEFAULT_BLANK_SHEETS = frozenset({"sheet", "sheet1"})
+_IFC_MEP_FLOW_SEGMENT_TYPES = frozenset({
+    "IfcPipeSegment",
+    "IfcDuctSegment",
+    "IfcCableSegment",
+    "IfcCableCarrierSegment",
+    "IfcFlowSegment",
+})
+_IFC_CORE_API_FUNCS: tuple[str, ...] = (
+    "project.create_file",
+    "unit.assign_unit",
+    "context.add_context",
+    "root.create_entity",
+    "aggregate.assign_object",
+    "spatial.assign_container",
+    "geometry.edit_object_placement",
+    "geometry.add_profile_representation",
+    "geometry.add_mesh_representation",
+    "geometry.assign_representation",
+    "pset.add_pset",
+    "pset.edit_pset",
+)
 
 _IFC_CIRCULATION_HINT_RE = re.compile(
     r"(?:^|[^a-z])(road|roadway|pavement|corridor|driveway|lane|walkway|sidewalk|"
@@ -463,6 +488,12 @@ def format_ifc_spatial_summary(
     if closest:
         cl_s = ", ".join(f"{c['a']}<->{c['b']}={c['clearance_m']:.2f}m" for c in closest[:5])
         lines.append(f"  - Closest pairwise XY clearances: {cl_s}")
+    orph = int(spatial.get("orphan_element_count") or 0)
+    if orph > 0:
+        lines.append(f"  - Uncontained orphan IfcElement(s): {orph} (missing spatial containment)")
+    coll = int(spatial.get("collapsed_mep_count") or 0)
+    if coll > 0:
+        lines.append(f"  - Collapsed/zero-length MEP segment(s): {coll}")
     return lines
 
 
@@ -624,6 +655,301 @@ def _match_xlsx_template(
     return None
 
 
+_EXCEL_CELL_REF_RE = re.compile(r"(?<![A-Za-z0-9_.!])\$?([A-Z]{1,3})\$?([1-9]\d*)(?![A-Za-z0-9_(])")
+_EXCEL_RANGE_RE = re.compile(r"^\$?([A-Z]{1,3})\$?([1-9]\d*):\$?([A-Z]{1,3})\$?([1-9]\d*)$")
+_EXCEL_AGG_RE = re.compile(r"^=\s*(SUM|AVERAGE|AVG|MIN|MAX|COUNT)\s*\(([^()]+)\)\s*$", re.I)
+
+
+def _col_letters_to_idx(col: str) -> int:
+    idx = 0
+    for ch in col.upper():
+        idx = idx * 26 + (ord(ch) - ord("A") + 1)
+    return idx
+
+
+def _idx_to_col_letters(idx: int) -> str:
+    chars: list[str] = []
+    n = idx
+    while n > 0:
+        n, rem = divmod(n - 1, 26)
+        chars.append(chr(ord("A") + rem))
+    return "".join(reversed(chars))
+
+
+def _safe_eval_arith_ast(node: ast.AST) -> float:
+    if isinstance(node, ast.Expression):
+        return _safe_eval_arith_ast(node.body)
+    if isinstance(node, ast.Constant) and isinstance(node.value, (int, float)) and not isinstance(node.value, bool):
+        return float(node.value)
+    if isinstance(node, ast.UnaryOp):
+        v = _safe_eval_arith_ast(node.operand)
+        if isinstance(node.op, ast.UAdd):
+            return v
+        if isinstance(node.op, ast.USub):
+            return -v
+        raise ValueError("unsupported unary op")
+    if isinstance(node, ast.BinOp):
+        lv = _safe_eval_arith_ast(node.left)
+        rv = _safe_eval_arith_ast(node.right)
+        if isinstance(node.op, ast.Add):
+            return lv + rv
+        if isinstance(node.op, ast.Sub):
+            return lv - rv
+        if isinstance(node.op, ast.Mult):
+            return lv * rv
+        if isinstance(node.op, ast.Div):
+            if rv == 0.0:
+                raise ZeroDivisionError("div0")
+            return lv / rv
+        if isinstance(node.op, ast.Pow):
+            if abs(rv) > 20.0 or (lv < 0.0 and not float(rv).is_integer()):
+                raise ValueError("unsafe pow")
+            return lv**rv
+        raise ValueError("unsupported bin op")
+    raise ValueError("unsupported ast node")
+
+
+def _eval_simple_excel_formula(
+    formula: str,
+    cell_values: dict[str, float],
+    uncached_or_err_coords: set[str],
+) -> float | None:
+    """Safely recomputes common single-sheet Excel formulas (`SUM/AVERAGE/MIN/MAX/COUNT` & basic arithmetic) without eval().
+
+    Returns None for cross-sheet references, complex Excel functions, or missing/uncached inputs so there are zero false positives.
+    """
+    f = (formula or "").strip()
+    if not f.startswith("=") or len(f) > 240 or "!" in f:
+        return None
+    m_agg = _EXCEL_AGG_RE.match(f)
+    if m_agg:
+        fn = m_agg.group(1).upper()
+        args = [a.strip() for a in m_agg.group(2).split(",")]
+        vals: list[float] = []
+        for arg in args:
+            if not arg:
+                return None
+            m_rng = _EXCEL_RANGE_RE.match(arg.upper())
+            if m_rng:
+                c1 = _col_letters_to_idx(m_rng.group(1))
+                r1 = int(m_rng.group(2))
+                c2 = _col_letters_to_idx(m_rng.group(3))
+                r2 = int(m_rng.group(4))
+                c_lo, c_hi = min(c1, c2), max(c1, c2)
+                r_lo, r_hi = min(r1, r2), max(r1, r2)
+                if (c_hi - c_lo + 1) * (r_hi - r_lo + 1) > 10_000:
+                    return None
+                for rr in range(r_lo, r_hi + 1):
+                    for cc in range(c_lo, c_hi + 1):
+                        coord = f"{_idx_to_col_letters(cc)}{rr}"
+                        if coord in uncached_or_err_coords:
+                            return None
+                        if coord in cell_values:
+                            vals.append(cell_values[coord])
+            else:
+                m_cell = re.match(r"^\$?([A-Z]{1,3})\$?([1-9]\d*)$", arg.upper())
+                if m_cell:
+                    coord = f"{m_cell.group(1)}{m_cell.group(2)}"
+                    if coord in uncached_or_err_coords:
+                        return None
+                    if coord in cell_values:
+                        vals.append(cell_values[coord])
+                else:
+                    try:
+                        fv = float(arg)
+                        if not math.isfinite(fv):
+                            return None
+                        vals.append(fv)
+                    except ValueError:
+                        return None
+        if fn == "SUM":
+            return float(sum(vals))
+        if fn == "COUNT":
+            return float(len(vals))
+        if not vals:
+            return None
+        if fn in ("AVERAGE", "AVG"):
+            return float(sum(vals) / len(vals))
+        if fn == "MIN":
+            return float(min(vals))
+        if fn == "MAX":
+            return float(max(vals))
+        return None
+
+    expr = f[1:].strip()
+    if ":" in expr or re.search(r"[A-Za-z_]\s*\(", expr):
+        return None
+    missing = False
+
+    def _sub_ref(match: re.Match[str]) -> str:
+        nonlocal missing
+        coord = f"{match.group(1).upper()}{match.group(2)}"
+        if coord in uncached_or_err_coords or coord not in cell_values:
+            missing = True
+            return "0"
+        return repr(cell_values[coord])
+
+    subbed = _EXCEL_CELL_REF_RE.sub(_sub_ref, expr.upper())
+    if missing:
+        return None
+    subbed = subbed.replace("^", "**")
+    if not re.match(r"^[0-9.\s+\-*/()E]+$", subbed):
+        return None
+    try:
+        tree = ast.parse(subbed, mode="eval")
+        res = _safe_eval_arith_ast(tree)
+        return res if math.isfinite(res) else None
+    except Exception:
+        return None
+
+
+def _find_uniform_constant_columns(
+    headers: list[Any], data_rows: list[list[Any]]
+) -> list[tuple[str, float, int]]:
+    """Detects suspiciously uniform non-zero numeric placeholder columns across >=5 data rows (0 FP on geo/ID metadata)."""
+    if len(data_rows) < 5:
+        return []
+    max_cols = max((len(r) for r in data_rows), default=0)
+    uniform_cols: list[tuple[str, float, int]] = []
+    numeric_cols_total = 0
+    for ci in range(max_cols):
+        h_raw = headers[ci] if ci < len(headers) else None
+        h_str = str(h_raw).strip() if isinstance(h_raw, str) and h_raw.strip() else f"col_{ci + 1}"
+        if _XLSX_ID_COL_RE.match(h_str.replace(" ", "_").lower()):
+            continue
+        col_non_empty = [
+            r[ci]
+            for r in data_rows
+            if ci < len(r) and r[ci] is not None and str(r[ci]).strip() != ""
+        ]
+        if len(col_non_empty) < 5:
+            continue
+        nums: list[float] = []
+        for v in col_non_empty:
+            if isinstance(v, bool):
+                continue
+            if isinstance(v, (int, float)):
+                fv = float(v)
+                if math.isfinite(fv):
+                    nums.append(fv)
+            elif isinstance(v, str):
+                sv = v.strip().replace(",", "")
+                if sv:
+                    try:
+                        fv = float(sv)
+                        if math.isfinite(fv):
+                            nums.append(fv)
+                    except ValueError:
+                        pass
+        if len(nums) < 5 or len(nums) < 0.8 * len(col_non_empty):
+            continue
+        numeric_cols_total += 1
+        uniq = {round(x, 6) for x in nums}
+        if len(uniq) == 1:
+            const_val = next(iter(uniq))
+            if const_val != 0.0:
+                uniform_cols.append((h_str, const_val, len(nums)))
+    if (
+        len(uniform_cols) >= 2 and len(uniform_cols) >= 0.25 * max(numeric_cols_total, 1)
+    ) or (
+        len(data_rows) >= 10 and numeric_cols_total == 1 and len(uniform_cols) == 1
+    ):
+        return uniform_cols
+    return []
+
+
+def _compact_signature_str(fn: Any) -> str:
+    """Formats a compact parameter list without verbose typing annotations."""
+    try:
+        sig = inspect.signature(fn)
+        parts: list[str] = []
+        for pname, p in sig.parameters.items():
+            if p.default is inspect.Parameter.empty:
+                parts.append(pname)
+            else:
+                d_repr = repr(p.default)
+                if len(d_repr) > 28:
+                    d_repr = "..."
+                parts.append(f"{pname}={d_repr}")
+        return f"({', '.join(parts[:8])})"
+    except Exception:
+        return "(...)"
+
+
+def introspect_ifcopenshell_runtime() -> dict[str, Any] | None:
+    """Zero-hardcoding live runtime introspection of installed `ifcopenshell` version and core API signatures."""
+    try:
+        import ifcopenshell  # type: ignore
+
+        ver = str(getattr(ifcopenshell, "version", "") or getattr(ifcopenshell, "__version__", "") or "unknown")
+        sigs: list[str] = []
+        for dotted in _IFC_CORE_API_FUNCS:
+            mod_name, fn_name = dotted.split(".", 1)
+            try:
+                mod = importlib.import_module(f"ifcopenshell.api.{mod_name}")
+                fn = getattr(mod, fn_name, None)
+                if callable(fn):
+                    sigs.append(f"{dotted}{_compact_signature_str(fn)}")
+            except Exception:
+                pass
+        return {"version": ver, "signatures": sigs}
+    except Exception:
+        return None
+
+
+def _format_scratch_py_error(script_name: str, stderr: str, stdout: str = "") -> str:
+    """Extracts the exact offending user-script line, exception message, and live runtime API hints from scratch stderr."""
+    raw = (stderr or stdout or "").strip()
+    if not raw:
+        return "no stderr output"
+    lines = [
+        ln.rstrip()
+        for ln in raw.splitlines()
+        if ln.strip() and not (set(ln.strip()) <= {"^", "~"})
+    ]
+    user_frame = ""
+    for i, ln in enumerate(lines):
+        if 'File "' in ln and script_name in ln:
+            code_ln = lines[i + 1].strip() if (i + 1 < len(lines) and not lines[i + 1].lstrip().startswith("File \"")) else ""
+            user_frame = f"{ln.strip()} -> {code_ln}" if code_ln else ln.strip()
+
+    exc_lines: list[str] = []
+    for ln in reversed(lines):
+        if ln.lstrip().startswith("File \"") or ln.lstrip().startswith("Traceback "):
+            break
+        exc_lines.append(ln.strip())
+        if len(exc_lines) >= 4:
+            break
+    exc_lines.reverse()
+    exc_summary = " | ".join(exc_lines) if exc_lines else raw[-300:]
+
+    hints: list[str] = []
+    m_mod = re.search(r"No module named ['\"]ifcopenshell\.api\.([a-z0-9_]+)\.[a-z0-9_]+['\"]", raw, re.I)
+    if not m_mod:
+        m_mod = re.search(r"module ['\"]ifcopenshell\.api\.([a-z0-9_]+)['\"] has no attribute", raw, re.I)
+    if m_mod:
+        submod = m_mod.group(1)
+        try:
+            mod = importlib.import_module(f"ifcopenshell.api.{submod}")
+            avail = [
+                f"{n}{_compact_signature_str(getattr(mod, n))}"
+                for n in sorted(dir(mod))
+                if not n.startswith("_") and n != "wrap_usecases" and callable(getattr(mod, n))
+            ]
+            if avail:
+                hints.append(f"Hint: available ifcopenshell.api.{submod} callables: {', '.join(avail[:6])}")
+        except Exception:
+            pass
+    if re.search(r"Entity with name ['\"]_[a-z0-9_]+['\"] not found", raw, re.I):
+        hints.append(
+            "Hint: model.create<Type>() strips 'create' literally — use model.create_entity('IfcClassName', ...) "
+            "or exact PascalCase model.createIfcClassName(...), NEVER snake_case model.create_ifc_*()"
+        )
+
+    parts = [p for p in (user_frame, exc_summary, *hints) if p]
+    return " || ".join(parts)[:780]
+
+
 def _audit_xlsx_bytes(
     raw_bytes: bytes,
     label: str,
@@ -666,10 +992,13 @@ def _audit_xlsx_bytes(
 
     formula_errs: list[str] = []
     uncached_formulas: list[str] = []
+    stale_formulas: list[str] = []
     placeholders: list[str] = []
     non_finite: list[str] = []
     non_empty = 0
     sheet_non_empty: dict[str, int] = {}
+    sheet_row_counts: dict[str, int] = {}
+    sheet_hdr_str_counts: dict[str, int] = {}
     sheet_top_tokens: dict[str, set[str]] = {}
     uniform_findings: list[dict[str, Any]] = []
 
@@ -679,12 +1008,16 @@ def _audit_xlsx_bytes(
         s_non_empty = 0
         rows_vals: list[list[Any]] = []
         top_toks: set[str] = set()
+        sheet_num_vals: dict[str, float] = {}
+        sheet_bad_coords: set[str] = set()
+        sheet_formula_cells: list[tuple[str, str, Any]] = []
         for r_idx, row in enumerate(ws.iter_rows(values_only=False), start=1):
             row_vals: list[Any] = []
             row_has_data = False
             for c_idx, cell in enumerate(row, start=1):
                 val = cell.value
                 raw_val = ws_f.cell(r_idx, c_idx).value
+                coord_u = str(cell.coordinate).upper()
                 row_vals.append(val)
                 if val is not None and val != "":
                     non_empty += 1
@@ -692,22 +1025,50 @@ def _audit_xlsx_bytes(
                     row_has_data = True
                     if r_idx <= 5 and isinstance(val, str):
                         top_toks.add(val.strip().lower())
+                    if isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(float(val)):
+                        sheet_num_vals[coord_u] = float(val)
+                    if isinstance(raw_val, str) and raw_val.strip().startswith("="):
+                        sheet_formula_cells.append((coord_u, raw_val.strip(), val))
                 elif isinstance(raw_val, str) and raw_val.startswith("="):
                     uncached_formulas.append(f"{sname}!{cell.coordinate}")
+                    sheet_bad_coords.add(coord_u)
                 if isinstance(val, float) and not math.isfinite(val):
                     non_finite.append(f"{sname}!{cell.coordinate}={val}")
+                    sheet_bad_coords.add(coord_u)
                 elif isinstance(val, str):
                     sv = val.strip()
                     if sv in EXCEL_ERROR_TOKENS:
                         formula_errs.append(f"{sname}!{cell.coordinate}={sv}")
+                        sheet_bad_coords.add(coord_u)
                     elif _CSV_NONFINITE_RE.match(sv):
                         non_finite.append(f"{sname}!{cell.coordinate}={sv}")
+                        sheet_bad_coords.add(coord_u)
                     elif PLACEHOLDER_CELL_RE.match(sv):
                         placeholders.append(f"{sname}!{cell.coordinate}={sv}")
             if row_has_data:
                 rows_vals.append(row_vals)
         sheet_non_empty[sname] = s_non_empty
+        sheet_row_counts[sname] = len(rows_vals)
+        sheet_hdr_str_counts[sname] = (
+            sum(1 for v in rows_vals[0] if isinstance(v, str) and v.strip())
+            if len(rows_vals) == 1
+            else 0
+        )
         sheet_top_tokens[sname] = top_toks
+
+        # General-purpose cached-formula consistency audit (detects stale cached values after input edits)
+        for coord_u, f_str, cached_v in sheet_formula_cells:
+            if not (isinstance(cached_v, (int, float)) and not isinstance(cached_v, bool) and math.isfinite(float(cached_v))):
+                continue
+            expected_v = _eval_simple_excel_formula(f_str, sheet_num_vals, sheet_bad_coords)
+            if expected_v is None:
+                continue
+            cv = float(cached_v)
+            tol = max(1e-3, 1e-3 * abs(expected_v))
+            if abs(cv - expected_v) > tol:
+                stale_formulas.append(
+                    f"{sname}!{coord_u}: '{f_str}' recomputes to {expected_v:.6g} != cached {cv:.6g}"
+                )
 
         # General-purpose uniform-constant numeric column audit across multi-row tables
         if len(rows_vals) >= 6:
@@ -719,51 +1080,36 @@ def _audit_xlsx_bytes(
                     break
             hdr_row = rows_vals[hdr_idx]
             data_rows = rows_vals[hdr_idx + 1 :]
-            if len(data_rows) >= 5:
-                max_cols = max((len(r) for r in data_rows), default=0)
-                uniform_cols: list[tuple[str, float, int]] = []
-                numeric_cols_total = 0
-                for ci in range(max_cols):
-                    h_raw = hdr_row[ci] if ci < len(hdr_row) else None
-                    h_str = str(h_raw).strip() if isinstance(h_raw, str) and h_raw.strip() else f"col_{ci + 1}"
-                    if _XLSX_ID_COL_RE.match(h_str.replace(" ", "_").lower()):
-                        continue
-                    col_non_empty = [
-                        r[ci] for r in data_rows
-                        if ci < len(r) and r[ci] is not None and r[ci] != ""
-                    ]
-                    if len(col_non_empty) < 5:
-                        continue
-                    nums = [
-                        float(v) for v in col_non_empty
-                        if isinstance(v, (int, float))
-                        and not isinstance(v, bool)
-                        and math.isfinite(float(v))
-                    ]
-                    if len(nums) < 5 or len(nums) < 0.8 * len(col_non_empty):
-                        continue
-                    numeric_cols_total += 1
-                    uniq = {round(x, 6) for x in nums}
-                    if len(uniq) == 1:
-                        const_val = next(iter(uniq))
-                        if const_val != 0.0:
-                            uniform_cols.append((h_str, const_val, len(nums)))
-                if len(uniform_cols) >= 2 or (
-                    len(data_rows) >= 10 and numeric_cols_total == 1 and len(uniform_cols) == 1
-                ):
-                    cols_desc = ", ".join(f"{c}={v:g}" for c, v, _ in uniform_cols[:6])
-                    warnings.append(
-                        f"{label}: sheet '{sname}' ({len(data_rows)} data rows) has suspiciously uniform "
-                        f"constant numeric column(s) ({cols_desc}) — verify values are physically computed "
-                        f"rather than repeated placeholders"
-                    )
-                    uniform_findings.append(
-                        {
-                            "sheet": sname,
-                            "rows": len(data_rows),
-                            "columns": [{"col": c, "value": v, "count": n} for c, v, n in uniform_cols[:6]],
-                        }
-                    )
+            uniform_cols = _find_uniform_constant_columns(hdr_row, data_rows)
+            if uniform_cols:
+                cols_desc = ", ".join(f"{c}={v:g}" for c, v, _ in uniform_cols[:6])
+                warnings.append(
+                    f"{label}: sheet '{sname}' ({len(data_rows)} data rows) has suspiciously uniform "
+                    f"constant numeric column(s) ({cols_desc}) — verify values are physically computed "
+                    f"rather than repeated placeholders"
+                )
+                uniform_findings.append(
+                    {
+                        "sheet": sname,
+                        "rows": len(data_rows),
+                        "columns": [{"col": c, "value": v, "count": n} for c, v, n in uniform_cols[:6]],
+                    }
+                )
+
+    # General-purpose header-only (0-data-row) worksheet audit for multi-sheet deliverables
+    is_self_template = bool(source_path and _is_template_xlsx_path(source_path))
+    if len(sheetnames) >= 2 and not is_self_template and any(cnt >= 2 for cnt in sheet_row_counts.values()):
+        hdr_only = [
+            s for s in sheetnames
+            if sheet_row_counts.get(s, 0) == 1 and sheet_hdr_str_counts.get(s, 0) >= 2
+        ]
+        if hdr_only:
+            warnings.append(
+                f"{label}: worksheet(s) {hdr_only[:6]} have a header row only (0 data rows) alongside "
+                f"populated sheet(s) — verify no required engineering table/ledger was left unpopulated"
+            )
+            if details is not None:
+                details["header_only_sheets"] = hdr_only[:10]
 
     if details is not None:
         if "non_empty_cells" not in details:
@@ -821,6 +1167,12 @@ def _audit_xlsx_bytes(
         errors.append(
             f"{label}: xlsx has {len(uncached_formulas)} uncached formula cell(s) reading None under data_only=True ({sample}); "
             "write computed values or recalculate via LibreOffice"
+        )
+    if stale_formulas:
+        sample = "; ".join(stale_formulas[:6])
+        errors.append(
+            f"{label}: xlsx has {len(stale_formulas)} stale/inconsistent cached formula(s) ({sample}); "
+            "recalculate via LibreOffice or write fresh computed values"
         )
     if formula_errs:
         sample = ", ".join(formula_errs[:10])
@@ -977,6 +1329,18 @@ def _audit_csv_bytes(
         errors.append(f"{label}: csv contains non-finite value(s) (NaN/Inf): {', '.join(non_finite[:8])}")
     if phs:
         errors.append(f"{label}: csv contains {len(phs)} unresolved placeholder(s): {', '.join(phs[:6])}")
+    if len(rows) >= 6 and warnings is not None:
+        ucols = _find_uniform_constant_columns(header, rows[1:])
+        if ucols:
+            cols_desc = ", ".join(f"{c}={v:g}" for c, v, _ in ucols[:6])
+            warnings.append(
+                f"{label}: csv ({len(rows) - 1} data rows) has suspiciously uniform constant numeric "
+                f"column(s) ({cols_desc}) — verify values are physically computed rather than repeated placeholders"
+            )
+            if details is not None:
+                details["csv_uniform_columns"] = [
+                    {"col": c, "value": v, "count": n} for c, v, n in ucols[:8]
+                ]
 
 
 def _check_csv(path: pathlib.Path, finding: ArtifactFinding) -> None:
@@ -1767,6 +2131,67 @@ def _check_ifc(path: pathlib.Path, finding: ArtifactFinding) -> None:
                     cross_overlaps.sort(key=lambda o: -o["area_m2"])
                     clashes_3d.sort(key=lambda c: -c["vol_m3"])
                     clearances.sort(key=lambda c: c["clearance_m"])
+                    scene_ext_m = round(max(sx1 - sx0, sy1 - sy0), 3)
+
+                    # 4. General-purpose spatial containment (orphan IfcElement), unit-scale & collapsed MEP checks
+                    contained_ids: set[int] = set()
+                    for rel in model.by_type("IfcRelContainedInSpatialStructure"):
+                        for ch in _iter_ifc_entities(getattr(rel, "RelatedElements", None)):
+                            contained_ids.add(int(ch.id()))
+                    for rtype in ("IfcRelAggregates", "IfcRelNests"):
+                        try:
+                            for rel in model.by_type(rtype):
+                                for ch in _iter_ifc_entities(getattr(rel, "RelatedObjects", None)):
+                                    contained_ids.add(int(ch.id()))
+                        except Exception:
+                            pass
+                    try:
+                        for rel in model.by_type("IfcRelFillsElement"):
+                            ch = getattr(rel, "RelatedBuildingElement", None)
+                            if hasattr(ch, "id"):
+                                contained_ids.add(int(ch.id()))
+                    except Exception:
+                        pass
+                    orphan_elems: list[str] = []
+                    for el in elements:
+                        if _ifc_is_a_safe(el, "IfcFeatureElement") or _ifc_is_a_safe(el, "IfcVirtualElement"):
+                            continue
+                        if int(el.id()) not in contained_ids:
+                            orphan_elems.append(f"{el.is_a()} '{getattr(el, 'Name', None) or f'#{el.id()}'}'")
+                    if orphan_elems:
+                        finding.warnings.append(
+                            f"ifc has {len(orphan_elems)}/{len(elements)} IfcElement(s) not assigned to any spatial "
+                            f"container (IfcRelContainedInSpatialStructure/IfcRelAggregates): {', '.join(orphan_elems[:5])}"
+                        )
+
+                    if len(spatial_items) >= 3 and isinstance(unit_scale_m, (int, float)):
+                        if unit_scale_m <= 0.01 and scene_ext_m < 0.25:
+                            finding.warnings.append(
+                                f"ifc unit-scale mismatch suspected: length unit scale is {unit_scale_m:g}m (mm/cm) "
+                                f"yet {len(spatial_items)} Body products span only {scene_ext_m:.4f}m — verify placement "
+                                "coordinates were not divided by 1000"
+                            )
+                        elif unit_scale_m >= 0.5 and scene_ext_m > 50_000.0:
+                            finding.warnings.append(
+                                f"ifc unit-scale mismatch suspected: length unit scale is {unit_scale_m:g}m yet "
+                                f"{len(spatial_items)} Body products span {scene_ext_m:.1f}m (>50 km) — verify "
+                                "coordinates were not written in millimetres inside a metre model"
+                            )
+
+                    collapsed_mep: list[str] = []
+                    for it in spatial_items:
+                        if it["type"] in _IFC_MEP_FLOW_SEGMENT_TYPES:
+                            max_d = max(float(it["dx"]), float(it["dy"]), float(it["dz"]))
+                            min_d = min(float(it["dx"]), float(it["dy"]), float(it["dz"]))
+                            if max_d < 0.01 or min_d <= 1e-5:
+                                collapsed_mep.append(
+                                    f"{it['type']} '{it['name']}' ({it['dx']:.4f}x{it['dy']:.4f}x{it['dz']:.4f}m)"
+                                )
+                    if collapsed_mep:
+                        finding.warnings.append(
+                            f"ifc has {len(collapsed_mep)} collapsed/zero-length MEP flow segment(s): {', '.join(collapsed_mep[:6])}"
+                        )
+
                     for ov in overlaps[:6]:
                         finding.warnings.append(
                             f"ifc spatial overlap between '{ov['a']}' and '{ov['b']}' (2D overlap={ov['area_m2']:.2f} m2)"
@@ -1793,7 +2218,7 @@ def _check_ifc(path: pathlib.Path, finding: ArtifactFinding) -> None:
                         "products_checked": checked_count,
                         "family_counts": fam_counts,
                         "scene_bbox": [round(sx0, 3), round(sy0, 3), round(sz0, 3), round(sx1, 3), round(sy1, 3), round(sz1, 3)],
-                        "scene_extent_m": round(max(sx1 - sx0, sy1 - sy0), 3),
+                        "scene_extent_m": scene_ext_m,
                         "products": compact_prods,
                         "overlaps": overlaps[:10],
                         "cross_category_overlaps": cross_overlaps[:10],
@@ -1801,6 +2226,8 @@ def _check_ifc(path: pathlib.Path, finding: ArtifactFinding) -> None:
                         "clashes_3d": clashes_3d[:10],
                         "clash_3d_count": len(clashes_3d),
                         "closest_pairs": clearances[:6],
+                        "orphan_element_count": len(orphan_elems),
+                        "collapsed_mep_count": len(collapsed_mep),
                     }
                 if geom_errs:
                     finding.errors.append(
@@ -1848,11 +2275,18 @@ def _check_dxf(path: pathlib.Path, finding: ArtifactFinding) -> None:
                         non_finite += 1
                         break
         finding.details["text_entities"] = text_count
+        geom_count = msp_count - text_count
+        finding.details["geom_entities"] = geom_count
         if non_finite:
             finding.errors.append(f"dxf contains {non_finite} entity/entities with NaN/Inf coordinates")
         if placeholders:
             finding.errors.append(
                 f"dxf contains {len(placeholders)} unresolved placeholder text entity/entities: {', '.join(placeholders[:6])}"
+            )
+        if geom_count == 0 and text_count <= 2 and not placeholders:
+            finding.warnings.append(
+                f"dxf appears to be a minimal text-only stub ({text_count} text entity/entities, 0 geometric entities) — "
+                "verify drawing geometry / schedule entities were actually populated"
             )
     except ImportError:
         txt = path.read_text(encoding="utf-8", errors="replace")
@@ -1922,6 +2356,8 @@ def _check_zip(
                         _check_dxf(tmp_dxf, sub_f)
                         for e in sub_f.errors:
                             finding.errors.append(f"zip member {info.filename}: {e}")
+                        for w in sub_f.warnings:
+                            finding.warnings.append(f"zip member {info.filename}: {w}")
                 elif mext == ".pdf":
                     head = zf.read(info.filename)[:5]
                     if head != b"%PDF-":
@@ -2004,9 +2440,9 @@ def _check_py_deliverable(path: pathlib.Path, finding: ArtifactFinding) -> None:
             return
         finding.details["scratch_rc"] = proc.returncode
         if proc.returncode != 0:
-            err_tail = (proc.stderr or proc.stdout or "").strip()[-400:]
+            err_diag = _format_scratch_py_error(path.name, proc.stderr or "", proc.stdout or "")
             finding.errors.append(
-                f"isolated scratch execution failed (rc={proc.returncode}): {err_tail} — "
+                f"isolated scratch execution failed (rc={proc.returncode}): {err_diag} — "
                 "deliverable script must run self-contained from any working directory without relative input paths"
             )
             return
@@ -2292,6 +2728,32 @@ for p in pkgs:
     except Exception:
         pass
 
+ifcopenshell_api = None
+if "ifcopenshell" in avail:
+    try:
+        import inspect as _insp, ifcopenshell as _ifc_mod
+        _ver = str(getattr(_ifc_mod, "version", "") or getattr(_ifc_mod, "__version__", "") or "unknown")
+        _sigs = []
+        for _dotted in ("project.create_file", "unit.assign_unit", "context.add_context", "root.create_entity", "aggregate.assign_object", "spatial.assign_container", "geometry.edit_object_placement", "geometry.add_profile_representation", "geometry.add_mesh_representation", "geometry.assign_representation", "pset.add_pset", "pset.edit_pset"):
+            _mn, _fn = _dotted.split(".", 1)
+            try:
+                _m = importlib.import_module(f"ifcopenshell.api.{_mn}")
+                _f = getattr(_m, _fn, None)
+                if callable(_f):
+                    _parts = []
+                    for _pn, _pp in _insp.signature(_f).parameters.items():
+                        if _pp.default is _insp.Parameter.empty:
+                            _parts.append(_pn)
+                        else:
+                            _dr = repr(_pp.default)
+                            _parts.append(f"{_pn}={'...' if len(_dr) > 28 else _dr}")
+                    _sigs.append(f"{_dotted}({', '.join(_parts[:8])})")
+            except Exception:
+                pass
+        ifcopenshell_api = {"version": _ver, "signatures": _sigs}
+    except Exception:
+        ifcopenshell_api = None
+
 print(json.dumps({
     "workdir": wd,
     "file_count": len(files),
@@ -2300,6 +2762,7 @@ print(json.dumps({
     "xlsx_sheets": xlsx_sheets,
     "dxf_index": dxf_index,
     "python_packages": avail,
+    "ifcopenshell_api": ifcopenshell_api,
 }, ensure_ascii=False))
 """.strip()
     return f"PLE_WORKDIR={json.dumps(workdir)} python3 -c {json.dumps(py_code)}"
@@ -2310,9 +2773,9 @@ def build_container_audit_script(
     *,
     xlsx_templates: list[dict[str, Any]] | None = None,
 ) -> str:
-    """Returns a self-contained container-side Python audit command (with deep inside-ZIP, uncached-formula, template-sheet/uniform-row XLSX, cross-category IFC4 2D/3D clash, DOCX XML & isolated .py scratch checks)."""
+    """Returns a self-contained container-side Python audit command (with deep inside-ZIP, uncached & stale-cached formula, header-only tab, template-sheet/uniform-row XLSX+CSV, stub-DXF, cross-category IFC4 2D/3D clash + spatial-containment/unit-scale/collapsed-MEP, DOCX XML & smart isolated .py scratch checks)."""
     py_code = r"""
-import csv, io, json, math, os, pathlib, posixpath, py_compile, re, shutil, subprocess, sys, tempfile, time, xml.etree.ElementTree as ET, zipfile
+import ast, csv, importlib, inspect, io, json, math, os, pathlib, posixpath, py_compile, re, shutil, subprocess, sys, tempfile, time, xml.etree.ElementTree as ET, zipfile
 
 paths = json.loads(os.environ["PLE_AUDIT_PATHS"])
 raw_tpls = json.loads(os.environ.get("PLE_XLSX_TEMPLATES") or "[]")
@@ -2322,8 +2785,12 @@ INLINE_PH_RE = re.compile(r"(?:\[\s*(?:tbd|tba|todo|xxx+|insert\b[^\]]{0,40})\s*
 NONFIN_RE = re.compile(r"^\s*(?:nan|[+-]?inf(?:inity)?)\s*$", re.I)
 TPL_DIR_RE = re.compile(r"(?:^|[\\/])(?:templates?|starters?|forms?)(?:[\\/]|$)", re.I)
 TPL_NAME_RE = re.compile(r"(?:^|[_\-\s])(template|blank|starter|form)(?:[_\-\s]|$)", re.I)
-ID_COL_RE = re.compile(r"^(?:id|no|num|number|index|idx|row|seq|phase|year|rev|revision|code|flag|status|type|class|tier|level|grade|item|line|sheet|zone|mark|tag)$|(?:^|_)(?:id|no|idx|code|flag|phase|year|rev|num)$", re.I)
+ID_COL_RE = re.compile(r"^(?:id|no|num|number|index|idx|row|seq|phase|year|rev|revision|code|flag|status|type|class|tier|level|grade|item|line|sheet|zone|mark|tag|latitude|longitude|lat|lon|lng|elevation|altitude|hour|day|month|station)$|(?:^|_)(?:id|no|idx|code|flag|phase|year|rev|num)$", re.I)
 DEF_BLANK_SHEETS = {"sheet", "sheet1"}
+MEP_SEG_TYPES = {"IfcPipeSegment", "IfcDuctSegment", "IfcCableSegment", "IfcCableCarrierSegment", "IfcFlowSegment"}
+CELL_REF_RE = re.compile(r"(?<![A-Za-z0-9_.!])\$?([A-Z]{1,3})\$?([1-9]\d*)(?![A-Za-z0-9_(])")
+RANGE_RE = re.compile(r"^\$?([A-Z]{1,3})\$?([1-9]\d*):\$?([A-Z]{1,3})\$?([1-9]\d*)$")
+AGG_RE = re.compile(r"^=\s*(SUM|AVERAGE|AVG|MIN|MAX|COUNT)\s*\(([^()]+)\)\s*$", re.I)
 CIRC_HINT_RE = re.compile(r"(?:^|[^a-z])(road|roadway|pavement|corridor|driveway|lane|walkway|sidewalk|apron|parking|circulation|pad|haul|pathway|access[_\s-]?way|fire[_\s-]?lane)(?:$|[^a-z])", re.I)
 BLDG_HINT_RE = re.compile(r"(?:^|[^a-z])(building|massing|facility|hall|plant|structure|block|wing|annex|tower)(?:$|[^a-z])", re.I)
 CIRC_TYPES = {"IfcRoad", "IfcRoadPart", "IfcPavement", "IfcCourse", "IfcCivilElement", "IfcGeographicElement", "IfcTransportElement", "IfcBridge", "IfcBridgePart", "IfcRailway", "IfcRailwayPart"}
@@ -2420,7 +2887,210 @@ def find_misplaced_matches(target_raw):
                 return hits
     return hits
 
-def audit_csv_bytes(raw_bytes, label, errors):
+def _col_idx(col):
+    i = 0
+    for ch in col.upper():
+        i = i * 26 + (ord(ch) - ord("A") + 1)
+    return i
+
+def _idx_col(i):
+    cs = []
+    while i > 0:
+        i, r = divmod(i - 1, 26)
+        cs.append(chr(ord("A") + r))
+    return "".join(reversed(cs))
+
+def _eval_arith_ast(node):
+    if isinstance(node, ast.Expression):
+        return _eval_arith_ast(node.body)
+    if isinstance(node, ast.Constant) and isinstance(node.value, (int, float)) and not isinstance(node.value, bool):
+        return float(node.value)
+    if isinstance(node, ast.UnaryOp):
+        v = _eval_arith_ast(node.operand)
+        if isinstance(node.op, ast.UAdd):
+            return v
+        if isinstance(node.op, ast.USub):
+            return -v
+        raise ValueError("uop")
+    if isinstance(node, ast.BinOp):
+        l, r = _eval_arith_ast(node.left), _eval_arith_ast(node.right)
+        if isinstance(node.op, ast.Add):
+            return l + r
+        if isinstance(node.op, ast.Sub):
+            return l - r
+        if isinstance(node.op, ast.Mult):
+            return l * r
+        if isinstance(node.op, ast.Div):
+            return l / r
+        if isinstance(node.op, ast.Pow):
+            if abs(r) > 20.0 or (l < 0.0 and not float(r).is_integer()):
+                raise ValueError("pow")
+            return l ** r
+        raise ValueError("bop")
+    raise ValueError("ast")
+
+def _eval_formula(formula, cvals, bad_coords):
+    f = (formula or "").strip()
+    if not f.startswith("=") or len(f) > 240 or "!" in f:
+        return None
+    ma = AGG_RE.match(f)
+    if ma:
+        fn = ma.group(1).upper()
+        vals = []
+        for a in [x.strip() for x in ma.group(2).split(",")]:
+            if not a:
+                return None
+            mr = RANGE_RE.match(a.upper())
+            if mr:
+                c1, r1, c2, r2 = _col_idx(mr.group(1)), int(mr.group(2)), _col_idx(mr.group(3)), int(mr.group(4))
+                cl, ch, rl, rh = min(c1, c2), max(c1, c2), min(r1, r2), max(r1, r2)
+                if (ch - cl + 1) * (rh - rl + 1) > 10000:
+                    return None
+                for rr in range(rl, rh + 1):
+                    for cc in range(cl, ch + 1):
+                        k = f"{_idx_col(cc)}{rr}"
+                        if k in bad_coords:
+                            return None
+                        if k in cvals:
+                            vals.append(cvals[k])
+            else:
+                mc = re.match(r"^\$?([A-Z]{1,3})\$?([1-9]\d*)$", a.upper())
+                if mc:
+                    k = f"{mc.group(1)}{mc.group(2)}"
+                    if k in bad_coords:
+                        return None
+                    if k in cvals:
+                        vals.append(cvals[k])
+                else:
+                    try:
+                        fv = float(a)
+                        if not math.isfinite(fv):
+                            return None
+                        vals.append(fv)
+                    except ValueError:
+                        return None
+        if fn == "SUM":
+            return float(sum(vals))
+        if fn == "COUNT":
+            return float(len(vals))
+        if not vals:
+            return None
+        if fn in ("AVERAGE", "AVG"):
+            return float(sum(vals) / len(vals))
+        if fn == "MIN":
+            return float(min(vals))
+        if fn == "MAX":
+            return float(max(vals))
+        return None
+    ex = f[1:].strip()
+    if ":" in ex or re.search(r"[A-Za-z_]\s*\(", ex):
+        return None
+    miss = [False]
+    def _sr(m):
+        k = f"{m.group(1).upper()}{m.group(2)}"
+        if k in bad_coords or k not in cvals:
+            miss[0] = True
+            return "0"
+        return repr(cvals[k])
+    sb = CELL_REF_RE.sub(_sr, ex.upper()).replace("^", "**")
+    if miss[0] or not re.match(r"^[0-9.\s+\-*/()E]+$", sb):
+        return None
+    try:
+        res = _eval_arith_ast(ast.parse(sb, mode="eval"))
+        return res if math.isfinite(res) else None
+    except Exception:
+        return None
+
+def _unif_cols(hdr, drows):
+    if len(drows) < 5:
+        return []
+    mcols = max((len(r) for r in drows), default=0)
+    ucols, ntot = [], 0
+    for ci in range(mcols):
+        hr = hdr[ci] if ci < len(hdr) else None
+        hs = str(hr).strip() if isinstance(hr, str) and hr.strip() else f"col_{ci + 1}"
+        if ID_COL_RE.match(hs.replace(" ", "_").lower()):
+            continue
+        cvals = [r[ci] for r in drows if ci < len(r) and r[ci] is not None and str(r[ci]).strip() != ""]
+        if len(cvals) < 5:
+            continue
+        nums = []
+        for v in cvals:
+            if isinstance(v, bool):
+                continue
+            if isinstance(v, (int, float)):
+                fv = float(v)
+                if math.isfinite(fv):
+                    nums.append(fv)
+            elif isinstance(v, str):
+                sv = v.strip().replace(",", "")
+                if sv:
+                    try:
+                        fv = float(sv)
+                        if math.isfinite(fv):
+                            nums.append(fv)
+                    except ValueError:
+                        pass
+        if len(nums) < 5 or len(nums) < 0.8 * len(cvals):
+            continue
+        ntot += 1
+        uq = {round(x, 6) for x in nums}
+        if len(uq) == 1:
+            cv = next(iter(uq))
+            if cv != 0.0:
+                ucols.append((hs, cv, len(nums)))
+    if (len(ucols) >= 2 and len(ucols) >= 0.25 * max(ntot, 1)) or (len(drows) >= 10 and ntot == 1 and len(ucols) == 1):
+        return ucols
+    return []
+
+def _compact_sig(fn):
+    try:
+        parts = []
+        for pn, pp in inspect.signature(fn).parameters.items():
+            if pp.default is inspect.Parameter.empty:
+                parts.append(pn)
+            else:
+                dr = repr(pp.default)
+                parts.append(f"{pn}={'...' if len(dr) > 28 else dr}")
+        return f"({', '.join(parts[:8])})"
+    except Exception:
+        return "(...)"
+
+def _fmt_scratch_err(sname, stderr_txt, stdout_txt=""):
+    raw = (stderr_txt or stdout_txt or "").strip()
+    if not raw:
+        return "no stderr output"
+    lns = [ln.rstrip() for ln in raw.splitlines() if ln.strip() and not (set(ln.strip()) <= {"^", "~"})]
+    uframe = ""
+    for i, ln in enumerate(lns):
+        if 'File "' in ln and sname in ln:
+            cln = lns[i + 1].strip() if (i + 1 < len(lns) and not lns[i + 1].lstrip().startswith('File "')) else ""
+            uframe = f"{ln.strip()} -> {cln}" if cln else ln.strip()
+    elns = []
+    for ln in reversed(lns):
+        if ln.lstrip().startswith('File "') or ln.lstrip().startswith("Traceback "):
+            break
+        elns.append(ln.strip())
+        if len(elns) >= 4:
+            break
+    elns.reverse()
+    esum = " | ".join(elns) if elns else raw[-300:]
+    hints = []
+    mm = re.search(r"No module named ['\"]ifcopenshell\.api\.([a-z0-9_]+)\.[a-z0-9_]+['\"]", raw, re.I) or re.search(r"module ['\"]ifcopenshell\.api\.([a-z0-9_]+)['\"] has no attribute", raw, re.I)
+    if mm:
+        sm = mm.group(1)
+        try:
+            mod = importlib.import_module(f"ifcopenshell.api.{sm}")
+            av = [f"{n}{_compact_sig(getattr(mod, n))}" for n in sorted(dir(mod)) if not n.startswith("_") and n != "wrap_usecases" and callable(getattr(mod, n))]
+            if av:
+                hints.append(f"Hint: available ifcopenshell.api.{sm} callables: {', '.join(av[:6])}")
+        except Exception:
+            pass
+    if re.search(r"Entity with name ['\"]_[a-z0-9_]+['\"] not found", raw, re.I):
+        hints.append("Hint: model.create<Type>() strips 'create' literally — use model.create_entity('IfcClassName', ...) or exact PascalCase model.createIfcClassName(...), NEVER snake_case model.create_ifc_*()")
+    return " || ".join([p for p in (uframe, esum, *hints) if p])[:780]
+
+def audit_csv_bytes(raw_bytes, label, errors, warnings=None, details=None):
     try:
         txt = raw_bytes.decode("utf-8-sig", errors="replace")
         rows = [r for r in csv.reader(io.StringIO(txt)) if any(c.strip() for c in r)]
@@ -2433,6 +3103,8 @@ def audit_csv_bytes(raw_bytes, label, errors):
     ncols = len(rows[0])
     if all(not c.strip() for c in rows[0]):
         errors.append(f"{label}: csv header row is blank")
+    if len(rows) == 1 and warnings is not None:
+        warnings.append(f"{label}: csv has header row only (0 data rows)")
     ragged = [i + 1 for i, r in enumerate(rows[1:], start=1) if len(r) != ncols]
     if ragged and ncols > 1:
         errors.append(f"{label}: csv has {len(ragged)} row(s) with column count != header ({ncols}) at row(s) {', '.join(str(x) for x in ragged[:6])}")
@@ -2454,6 +3126,13 @@ def audit_csv_bytes(raw_bytes, label, errors):
         errors.append(f"{label}: csv non-finite values (NaN/Inf) {', '.join(nonfin[:6])}")
     if phs:
         errors.append(f"{label}: csv unresolved placeholders {', '.join(phs[:6])}")
+    if len(rows) >= 6 and warnings is not None:
+        uc = _unif_cols(rows[0], rows[1:])
+        if uc:
+            cdesc = ", ".join(f"{c}={v:g}" for c, v, _ in uc[:6])
+            warnings.append(f"{label}: csv ({len(rows) - 1} data rows) has suspiciously uniform constant numeric column(s) ({cdesc}) — verify values are physically computed rather than repeated placeholders")
+            if details is not None:
+                details["csv_uniform_columns"] = [{"col": c, "value": v, "count": n} for c, v, n in uc[:8]]
 
 def audit_xlsx_bytes(raw_bytes, label, errors, warnings=None, details=None, src_path=None, member_name=None, baselines=None):
     warns = warnings if warnings is not None else []
@@ -2467,20 +3146,22 @@ def audit_xlsx_bytes(raw_bytes, label, errors, warnings=None, details=None, src_
         if not sheetnames:
             errors.append(f"{label}: xlsx has zero worksheets")
             return
-        errs, uncached, phs, nonfin = [], [], [], []
+        errs, uncached, stale, phs, nonfin = [], [], [], [], []
         non_empty = 0
-        s_counts, s_top = {}, {}
+        s_counts, s_rows, s_hdrs, s_top = {}, {}, {}, {}
         unif_out = []
         for sn in sheetnames:
             ws_v, ws_f = wb_v[sn], wb_f[sn]
             sc = 0
             rvals = []
             ttoks = set()
+            snum, sbad, sforms = {}, set(), []
             for r_i, row in enumerate(ws_v.iter_rows(values_only=False), start=1):
                 rv_list, rhas = [], False
                 for c_i, c in enumerate(row, start=1):
                     v = c.value
                     rv = ws_f.cell(r_i, c_i).value
+                    cu = str(c.coordinate).upper()
                     rv_list.append(v)
                     if v is not None and v != "":
                         non_empty += 1
@@ -2488,22 +3169,41 @@ def audit_xlsx_bytes(raw_bytes, label, errors, warnings=None, details=None, src_
                         rhas = True
                         if r_i <= 5 and isinstance(v, str):
                             ttoks.add(v.strip().lower())
+                        if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(float(v)):
+                            snum[cu] = float(v)
+                        if isinstance(rv, str) and rv.strip().startswith("="):
+                            sforms.append((cu, rv.strip(), v))
                     elif isinstance(rv, str) and rv.startswith("="):
                         uncached.append(f"{sn}!{c.coordinate}")
+                        sbad.add(cu)
                     if isinstance(v, float) and not math.isfinite(v):
                         nonfin.append(f"{sn}!{c.coordinate}={v}")
+                        sbad.add(cu)
                     elif isinstance(v, str):
                         sv = v.strip()
                         if sv in ERR_TOKS:
                             errs.append(f"{sn}!{c.coordinate}={sv}")
+                            sbad.add(cu)
                         elif NONFIN_RE.match(sv):
                             nonfin.append(f"{sn}!{c.coordinate}={sv}")
+                            sbad.add(cu)
                         elif PH_RE.match(sv):
                             phs.append(f"{sn}!{c.coordinate}={sv}")
                 if rhas:
                     rvals.append(rv_list)
             s_counts[sn] = sc
+            s_rows[sn] = len(rvals)
+            s_hdrs[sn] = sum(1 for v in rvals[0] if isinstance(v, str) and v.strip()) if len(rvals) == 1 else 0
             s_top[sn] = ttoks
+            for cu, fs, cv in sforms:
+                if not (isinstance(cv, (int, float)) and not isinstance(cv, bool) and math.isfinite(float(cv))):
+                    continue
+                exp_v = _eval_formula(fs, snum, sbad)
+                if exp_v is None:
+                    continue
+                fcv = float(cv)
+                if abs(fcv - exp_v) > max(1e-3, 1e-3 * abs(exp_v)):
+                    stale.append(f"{sn}!{cu}: '{fs}' -> {exp_v:.6g} != cached {fcv:.6g}")
             if len(rvals) >= 6:
                 h_idx = 0
                 for ri in range(min(5, len(rvals))):
@@ -2512,30 +3212,17 @@ def audit_xlsx_bytes(raw_bytes, label, errors, warnings=None, details=None, src_
                         break
                 hrow = rvals[h_idx]
                 drows = rvals[h_idx + 1:]
-                if len(drows) >= 5:
-                    mcols = max((len(r) for r in drows), default=0)
-                    ucols, ntot = [], 0
-                    for ci in range(mcols):
-                        hr = hrow[ci] if ci < len(hrow) else None
-                        hs = str(hr).strip() if isinstance(hr, str) and hr.strip() else f"col_{ci + 1}"
-                        if ID_COL_RE.match(hs.replace(" ", "_").lower()):
-                            continue
-                        cvals = [r[ci] for r in drows if ci < len(r) and r[ci] is not None and r[ci] != ""]
-                        if len(cvals) < 5:
-                            continue
-                        nums = [float(v) for v in cvals if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(float(v))]
-                        if len(nums) < 5 or len(nums) < 0.8 * len(cvals):
-                            continue
-                        ntot += 1
-                        uq = {round(x, 6) for x in nums}
-                        if len(uq) == 1:
-                            cv = next(iter(uq))
-                            if cv != 0.0:
-                                ucols.append((hs, cv, len(nums)))
-                    if len(ucols) >= 2 or (len(drows) >= 10 and ntot == 1 and len(ucols) == 1):
-                        cdesc = ", ".join(f"{c}={v:g}" for c, v, _ in ucols[:6])
-                        warns.append(f"{label}: sheet '{sn}' ({len(drows)} data rows) has suspiciously uniform constant numeric column(s) ({cdesc}) — verify values are physically computed rather than repeated placeholders")
-                        unif_out.append({"sheet": sn, "rows": len(drows), "columns": [{"col": c, "value": v, "count": n} for c, v, n in ucols[:6]]})
+                ucols = _unif_cols(hrow, drows)
+                if ucols:
+                    cdesc = ", ".join(f"{c}={v:g}" for c, v, _ in ucols[:6])
+                    warns.append(f"{label}: sheet '{sn}' ({len(drows)} data rows) has suspiciously uniform constant numeric column(s) ({cdesc}) — verify values are physically computed rather than repeated placeholders")
+                    unif_out.append({"sheet": sn, "rows": len(drows), "columns": [{"col": c, "value": v, "count": n} for c, v, n in ucols[:6]]})
+        if len(sheetnames) >= 2 and not (src_path and _is_tpl_xlsx(src_path)) and any(cnt >= 2 for cnt in s_rows.values()):
+            honly = [s for s in sheetnames if s_rows.get(s, 0) == 1 and s_hdrs.get(s, 0) >= 2]
+            if honly:
+                warns.append(f"{label}: worksheet(s) {honly[:6]} have a header row only (0 data rows) alongside populated sheet(s) — verify no required engineering table/ledger was left unpopulated")
+                if details is not None:
+                    details["header_only_sheets"] = honly[:10]
         if details is not None and unif_out:
             details.setdefault("xlsx_uniform_tables", []).extend(unif_out[:10])
         mtpl = _match_tpl(src_path, member_name or label, baselines or [])
@@ -2565,6 +3252,8 @@ def audit_xlsx_bytes(raw_bytes, label, errors, warnings=None, details=None, src_
             errors.append(f"{label}: 0 non-empty cached cells")
         if uncached:
             errors.append(f"{label}: {len(uncached)} uncached formula(s) read None under data_only=True ({', '.join(uncached[:6])}); write values or recalc via LibreOffice")
+        if stale:
+            errors.append(f"{label}: {len(stale)} stale/inconsistent cached formula(s) ({'; '.join(stale[:6])}); recalculate via LibreOffice or write fresh computed values")
         if errs:
             errors.append(f"{label}: formula errors {', '.join(errs[:8])}")
         if nonfin:
@@ -3088,7 +3777,37 @@ def audit_ifc_file(fp, label, errors, details=None, warnings=None):
                     covs.sort(key=lambda o: -o["area_m2"])
                     c3d.sort(key=lambda c: -c["vol_m3"])
                     cls.sort(key=lambda c: c["clearance_m"])
+                    sext = round(max(sx1 - sx0, sy1 - sy0), 3)
+                    cids = set()
+                    for rel in m.by_type("IfcRelContainedInSpatialStructure"):
+                        for ch in _iter_ents(getattr(rel, "RelatedElements", None)):
+                            cids.add(int(ch.id()))
+                    for rt in ("IfcRelAggregates", "IfcRelNests"):
+                        try:
+                            for rel in m.by_type(rt):
+                                for ch in _iter_ents(getattr(rel, "RelatedObjects", None)):
+                                    cids.add(int(ch.id()))
+                        except Exception:
+                            pass
+                    try:
+                        for rel in m.by_type("IfcRelFillsElement"):
+                            ch = getattr(rel, "RelatedBuildingElement", None)
+                            if hasattr(ch, "id"):
+                                cids.add(int(ch.id()))
+                    except Exception:
+                        pass
+                    orphs = [f"{el.is_a()} '{getattr(el, 'Name', None) or f'#{el.id()}'}'" for el in elems if not (_is_a_safe(el, "IfcFeatureElement") or _is_a_safe(el, "IfcVirtualElement")) and int(el.id()) not in cids]
+                    cmep = [f"{it['type']} '{it['name']}' ({it['dx']:.4f}x{it['dy']:.4f}x{it['dz']:.4f}m)" for it in sitems if it["type"] in MEP_SEG_TYPES and (max(float(it["dx"]), float(it["dy"]), float(it["dz"])) < 0.01 or min(float(it["dx"]), float(it["dy"]), float(it["dz"])) <= 1e-5)]
                     if warnings is not None:
+                        if orphs:
+                            warnings.append(f"{label}: ifc has {len(orphs)}/{len(elems)} IfcElement(s) not assigned to any spatial container (IfcRelContainedInSpatialStructure/IfcRelAggregates): {', '.join(orphs[:5])}")
+                        if len(sitems) >= 3 and isinstance(unit_scale_m, (int, float)):
+                            if unit_scale_m <= 0.01 and sext < 0.25:
+                                warnings.append(f"{label}: ifc unit-scale mismatch suspected: length unit scale is {unit_scale_m:g}m (mm/cm) yet {len(sitems)} Body products span only {sext:.4f}m — verify placement coordinates were not divided by 1000")
+                            elif unit_scale_m >= 0.5 and sext > 50000.0:
+                                warnings.append(f"{label}: ifc unit-scale mismatch suspected: length unit scale is {unit_scale_m:g}m yet {len(sitems)} Body products span {sext:.1f}m (>50 km) — verify coordinates were not written in millimetres inside a metre model")
+                        if cmep:
+                            warnings.append(f"{label}: ifc has {len(cmep)} collapsed/zero-length MEP flow segment(s): {', '.join(cmep[:6])}")
                         for ov in ovs[:6]:
                             warnings.append(f"{label}: ifc spatial overlap between '{ov['a']}' and '{ov['b']}' (2D overlap={ov['area_m2']:.2f} m2)")
                         for cov in covs[:10]:
@@ -3101,11 +3820,12 @@ def audit_ifc_file(fp, label, errors, details=None, warnings=None):
                             "unit_scale_m": unit_scale_m, "product_count": len(body_prods), "products_checked": checked_n,
                             "family_counts": fcounts,
                             "scene_bbox": [round(sx0, 3), round(sy0, 3), round(sz0, 3), round(sx1, 3), round(sy1, 3), round(sz1, 3)],
-                            "scene_extent_m": round(max(sx1 - sx0, sy1 - sy0), 3),
+                            "scene_extent_m": sext,
                             "products": cprods, "overlaps": ovs[:10],
                             "cross_category_overlaps": covs[:10], "cross_category_overlap_count": len(covs),
                             "clashes_3d": c3d[:10], "clash_3d_count": len(c3d),
                             "closest_pairs": cls[:6],
+                            "orphan_element_count": len(orphs), "collapsed_mep_count": len(cmep),
                         }
                 if gerrs:
                     errors.append(f"{label}: ifc 3D geometry tessellation failed on {len(gerrs)}/{max(checked_n, 1)} Body product(s): {'; '.join(gerrs[:4])}")
@@ -3116,7 +3836,7 @@ def audit_ifc_file(fp, label, errors, details=None, warnings=None):
     except Exception as exc:
         errors.append(f"{label}: ifc error {exc}")
 
-def audit_dxf_file(fp, label, errors, details=None):
+def audit_dxf_file(fp, label, errors, details=None, warnings=None):
     try:
         import ezdxf
         d = ezdxf.readfile(str(fp))
@@ -3131,10 +3851,11 @@ def audit_dxf_file(fp, label, errors, details=None):
         aud = d.audit()
         if aud.has_errors:
             errors.append(f"{label}: dxf audit errors ({len(aud.errors)}): {'; '.join(str(e)[:100] for e in aud.errors[:4])}")
-        phs, nonfin = [], 0
+        phs, nonfin, tcnt = [], 0, 0
         for ent in msp:
             dxft = ent.dxftype()
             if dxft in ("TEXT", "MTEXT"):
+                tcnt += 1
                 txt = (ent.dxf.text if dxft == "TEXT" else ent.plain_text()).strip()
                 if txt and PH_RE.match(txt):
                     phs.append(txt)
@@ -3144,10 +3865,16 @@ def audit_dxf_file(fp, label, errors, details=None):
                     if any(isinstance(c, float) and not math.isfinite(c) for c in pt):
                         nonfin += 1
                         break
+        gcnt = n - tcnt
+        if details is not None:
+            details["text_entities"] = tcnt
+            details["geom_entities"] = gcnt
         if nonfin:
             errors.append(f"{label}: dxf has {nonfin} entity/entities with NaN/Inf coordinates")
         if phs:
             errors.append(f"{label}: dxf has unresolved placeholders {', '.join(phs[:5])}")
+        if gcnt == 0 and tcnt <= 2 and not phs and warnings is not None:
+            warnings.append(f"{label}: dxf appears to be a minimal text-only stub ({tcnt} text entity/entities, 0 geometric entities) — verify drawing geometry / schedule entities were actually populated")
     except ImportError:
         txt = pathlib.Path(fp).read_text(encoding="utf-8", errors="replace")
         if "EOF" not in txt or "SECTION" not in txt:
@@ -3211,14 +3938,14 @@ for raw in paths:
                                 with tempfile.TemporaryDirectory() as td:
                                     fp = pathlib.Path(td) / "m.dxf"
                                     fp.write_bytes(zf.read(info.filename))
-                                    audit_dxf_file(fp, f"zip:{info.filename}", item["errors"])
+                                    audit_dxf_file(fp, f"zip:{info.filename}", item["errors"], None, item["warnings"])
                             elif mext == ".ifc":
                                 with tempfile.TemporaryDirectory() as td:
                                     fp = pathlib.Path(td) / "m.ifc"
                                     fp.write_bytes(zf.read(info.filename))
                                     audit_ifc_file(fp, f"zip:{info.filename}", item["errors"], item["details"], item["warnings"])
                             elif mext == ".csv":
-                                audit_csv_bytes(zf.read(info.filename), f"zip:{info.filename}", item["errors"])
+                                audit_csv_bytes(zf.read(info.filename), f"zip:{info.filename}", item["errors"], item["warnings"], item["details"])
                             elif mext == ".pdf":
                                 if zf.read(info.filename)[:5] != b"%PDF-":
                                     item["errors"].append(f"zip member {info.filename} invalid pdf header")
@@ -3243,8 +3970,8 @@ for raw in paths:
                             proc = subprocess.run([sys.executable, str(ts), str(tout)], cwd=str(tdp), capture_output=True, text=True, timeout=45)
                             item["details"]["scratch_rc"] = proc.returncode
                             if proc.returncode != 0:
-                                err_tail = (proc.stderr or proc.stdout or "").strip()[-400:]
-                                item["errors"].append(f"isolated scratch execution failed (rc={proc.returncode}): {err_tail}")
+                                err_diag = _fmt_scratch_err(p.name, proc.stderr or "", proc.stdout or "")
+                                item["errors"].append(f"isolated scratch execution failed (rc={proc.returncode}): {err_diag}")
                             elif uses_argv1 and (not tout.is_file() or tout.stat().st_size == 0):
                                 item["errors"].append(f"script references sys.argv[1] but wrote no non-empty file to {oname}")
                             elif tout.is_file() and tout.stat().st_size > 0:
@@ -3252,7 +3979,7 @@ for raw in paths:
                                 if oname.endswith(".ifc"):
                                     audit_ifc_file(tout, f"generated:{oname}", item["errors"], item["details"], item["warnings"])
                                 elif oname.endswith(".dxf"):
-                                    audit_dxf_file(tout, f"generated:{oname}", item["errors"], item["details"])
+                                    audit_dxf_file(tout, f"generated:{oname}", item["errors"], item["details"], item["warnings"])
                                 elif oname.endswith(".xlsx"):
                                     audit_xlsx_bytes(tout.read_bytes(), f"generated:{oname}", item["errors"], item["warnings"], item["details"], src_path=None, member_name=oname, baselines=eff_tpls)
                                 elif oname.endswith(".json"):
@@ -3262,9 +3989,9 @@ for raw in paths:
                 elif ext == ".ifc":
                     audit_ifc_file(p, p.name, item["errors"], item["details"], item["warnings"])
                 elif ext == ".dxf":
-                    audit_dxf_file(p, p.name, item["errors"], item["details"])
+                    audit_dxf_file(p, p.name, item["errors"], item["details"], item["warnings"])
                 elif ext == ".csv":
-                    audit_csv_bytes(p.read_bytes(), p.name, item["errors"])
+                    audit_csv_bytes(p.read_bytes(), p.name, item["errors"], item["warnings"], item["details"])
                 elif ext == ".xlsx":
                     audit_xlsx_bytes(p.read_bytes(), p.name, item["errors"], item["warnings"], item["details"], src_path=raw, member_name=p.name, baselines=eff_tpls)
                 elif ext == ".docx":

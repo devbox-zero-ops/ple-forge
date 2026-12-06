@@ -509,6 +509,11 @@ def _handle_request(
                             pass
                 eml_ledger.sort(key=lambda e: (e["ts"] == 0.0, e["ts"], e["path"]))
                 avail_pkgs = [pkg for pkg in _PROBE_PKGS if importlib.util.find_spec(pkg) is not None]
+                ifc_api_info = (
+                    verifier.introspect_ifcopenshell_runtime()
+                    if "ifcopenshell" in avail_pkgs
+                    else None
+                )
                 return {
                     "ok": True,
                     "exit_code": 0,
@@ -523,6 +528,7 @@ def _handle_request(
                         "xlsx_sheets": xlsx_sheets,
                         "dxf_index": dxf_index,
                         "python_packages": avail_pkgs,
+                        "ifcopenshell_api": ifc_api_info,
                     }),
                     "truncated": False,
                     "timed_out": False,
