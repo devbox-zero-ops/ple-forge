@@ -284,20 +284,46 @@ def _handle_request(
                     for p in raw_paths
                 ]
                 rep = verifier.audit_local_deliverables(mapped)
-                payload = {
-                    "passed": rep.passed,
-                    "findings": [
+                findings_out = []
+                for orig, mp, f in zip(raw_paths, mapped, rep.findings):
+                    errs = list(f.errors)
+                    if not pathlib.Path(mp).exists():
+                        bname = pathlib.Path(orig).name
+                        alters: list[str] = []
+                        if bname:
+                            for cand in sorted(sandbox_dir.rglob(bname)):
+                                if cand.is_file() and cand.stat().st_size > 0 and str(cand.resolve()) != str(pathlib.Path(mp).resolve()):
+                                    rel_c = cand.relative_to(sandbox_dir).as_posix()
+                                    alters.append(f"{workdir.rstrip('/')}/{rel_c}")
+                            if tmp_dir is not None and tmp_dir.is_dir():
+                                for cand in sorted(tmp_dir.rglob(bname)):
+                                    if cand.is_file() and cand.stat().st_size > 0:
+                                        rel_t = cand.relative_to(tmp_dir).as_posix()
+                                        alters.append(f"/tmp/{rel_t}")
+                        if alters:
+                            errs = [
+                                (
+                                    f"missing (found same-name file at {', '.join(alters[:3])} — "
+                                    "verify and move/copy to exact required path)"
+                                )
+                                if e == "file does not exist"
+                                else e
+                                for e in errs
+                            ]
+                    findings_out.append(
                         {
                             "path": orig,
                             "ok": f.ok,
                             "size": f.size,
                             "mtime": int(pathlib.Path(mp).stat().st_mtime) if pathlib.Path(mp).exists() else 0,
-                            "errors": f.errors,
+                            "errors": errs,
                             "warnings": f.warnings,
                             "details": f.details,
                         }
-                        for orig, mp, f in zip(raw_paths, mapped, rep.findings)
-                    ],
+                    )
+                payload = {
+                    "passed": rep.passed,
+                    "findings": findings_out,
                 }
                 return {
                     "ok": True,
@@ -334,13 +360,56 @@ def _handle_request(
                     "timed_out": False,
                 }
             if "PLE_WORKDIR=" in cmd and "python3 -c" in cmd:
+                import email.parser
+                import email.utils
+                import xml.etree.ElementTree as ET
+                import zipfile
+
                 files = []
+                eml_ledger = []
+                xlsx_sheets = []
+                hp = email.parser.HeaderParser()
                 for p in sorted(sandbox_dir.rglob("*")):
                     if not p.is_file() or "__pycache__" in p.parts or p.suffix == ".pyc":
                         continue
                     rel = p.relative_to(sandbox_dir).as_posix()
                     st = p.stat()
-                    files.append({"path": f"{workdir.rstrip('/')}/{rel}", "size": st.st_size, "mtime": int(st.st_mtime)})
+                    posix_p = f"{workdir.rstrip('/')}/{rel}"
+                    files.append({"path": posix_p, "size": st.st_size, "mtime": int(st.st_mtime)})
+                    low_s = p.suffix.lower()
+                    if low_s == ".eml" and len(eml_ledger) < 30 and st.st_size <= 10 * 1024 * 1024:
+                        try:
+                            with open(p, "r", encoding="utf-8", errors="replace") as fh:
+                                emsg = hp.parsestr(fh.read(8192), headersonly=True)
+                            date_s = str(emsg.get("Date") or "").strip()[:60]
+                            from_s = str(emsg.get("From") or "").strip()[:80]
+                            subj_s = str(emsg.get("Subject") or "").strip()[:120]
+                            ts = 0.0
+                            try:
+                                dt = email.utils.parsedate_to_datetime(date_s) if date_s else None
+                                if dt is not None:
+                                    ts = dt.timestamp()
+                            except Exception:
+                                ts = 0.0
+                            eml_ledger.append({"path": posix_p, "date": date_s, "from": from_s, "subject": subj_s, "ts": ts})
+                        except Exception:
+                            pass
+                    elif low_s == ".xlsx" and len(xlsx_sheets) < 25 and 0 < st.st_size <= 25 * 1024 * 1024:
+                        try:
+                            with zipfile.ZipFile(p, "r") as zf:
+                                if "xl/workbook.xml" in zf.namelist():
+                                    xroot = ET.fromstring(zf.read("xl/workbook.xml"))
+                                    names = [
+                                        el.attrib.get("name", "")
+                                        for el in xroot.iter()
+                                        if el.tag.endswith("}sheet") or el.tag == "sheet"
+                                    ]
+                                    names = [n for n in names if n]
+                                    if names:
+                                        xlsx_sheets.append({"path": posix_p, "sheets": names[:25]})
+                        except Exception:
+                            pass
+                eml_ledger.sort(key=lambda e: (e["ts"] == 0.0, e["ts"], e["path"]))
                 avail_pkgs = [pkg for pkg in _PROBE_PKGS if importlib.util.find_spec(pkg) is not None]
                 return {
                     "ok": True,
@@ -349,6 +418,11 @@ def _handle_request(
                         "workdir": workdir,
                         "file_count": len(files),
                         "files": files[:180],
+                        "eml_ledger": [
+                            {"path": e["path"], "date": e["date"], "from": e["from"], "subject": e["subject"]}
+                            for e in eml_ledger
+                        ],
+                        "xlsx_sheets": xlsx_sheets,
                         "python_packages": avail_pkgs,
                     }),
                     "truncated": False,

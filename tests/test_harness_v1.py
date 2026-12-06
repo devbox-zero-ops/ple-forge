@@ -1756,6 +1756,222 @@ def test_v26_dockerfile_workdir_parser_and_stream_miderror_recovery(tmp_path: pa
     assert "none" in slow_llm.calls
 
 
+def test_v27_relative_subdir_contract_extraction() -> None:
+    """Regression test (v2.7): extracts relative-subdirectory paths after `saved as` / `filed as`."""
+    instr = (
+        "Put it in a memo to Callaway for my signature, dated 10/31/2026, "
+        "saved as Correspondence/Client/Memo_to_Callaway_2026-10-31.docx."
+    )
+    c = verifier.extract_deliverable_contract(instr, "/filesystem")
+    assert c.required_files == ("/filesystem/Correspondence/Client/Memo_to_Callaway_2026-10-31.docx",)
+
+    instr2 = "Prepare the final register filed as Reports/Submittal_Log_Rev2.xlsx."
+    c2 = verifier.extract_deliverable_contract(instr2, "/app/files")
+    assert c2.required_files == ("/app/files/Reports/Submittal_Log_Rev2.xlsx",)
+
+
+def test_v27_zero_token_eml_ledger_xlsx_sheets_and_cwd_guard(tmp_path: pathlib.Path) -> None:
+    """Regression test (v2.7): zero-token probe emits CWD guard, chronological .eml ledger, and .xlsx sheet index."""
+    openpyxl = pytest.importorskip("openpyxl")
+
+    proj = tmp_path / "electrical__site_study__blind"
+    (proj / "correspondence").mkdir(parents=True)
+    (proj / "templates").mkdir(parents=True)
+
+    # Create two .eml files out of filename order to test chronological RFC-2822 sorting
+    (proj / "correspondence" / "a_later_addendum.eml").write_text(
+        "Date: Tue, 14 Jul 2026 09:30:00 -0500\n"
+        "From: Lead Engineer <lead@example.com>\n"
+        "Subject: Addendum 2 - Revised Ambient 42C\n\nBody.\n",
+        encoding="utf-8",
+    )
+    (proj / "correspondence" / "z_initial_basis.eml").write_text(
+        "Date: Mon, 01 Jun 2026 08:00:00 -0500\n"
+        "From: Owner Rep <owner@example.com>\n"
+        "Subject: Initial Design Criteria Rev0\n\nBody.\n",
+        encoding="utf-8",
+    )
+
+    wb = openpyxl.Workbook()
+    ws0 = wb.active
+    ws0.title = "front_sheet"
+    ws0["A1"] = "param"
+    wb.create_sheet("duct_assignment")
+    wb.create_sheet("cost_ledger")
+    wb.save(proj / "templates" / "calc_template.xlsx")
+
+    llm = ScriptedLLM(
+        [
+            harness_v1.ModelReply(
+                message={"role": "assistant", "content": "Reviewed workspace snapshot."},
+                finish_reason="stop",
+                input_tokens=300,
+                output_tokens=20,
+            )
+        ]
+    )
+    sim = asyncio.run(
+        local_runner.run_local_protocol_session(
+            instruction="Inspect the correspondence and templates.",
+            sandbox_dir=tmp_path,
+            workdir="/filesystem",
+            llm_client=llm,
+            config=harness_v1.HarnessConfig(
+                model_name="gemini-4-neon",
+                enable_workspace_probe=True,
+                enable_prefinish_gate=False,
+                max_verify_rounds=0,
+            ),
+        )
+    )
+    assert sim.error_message is None
+    user_msg = llm.seen_messages[0][1]["content"]
+    assert "IMPORTANT CWD RULE" in user_msg
+    assert "Correspondence Timeline" in user_msg
+    idx_jun = user_msg.find("Initial Design Criteria Rev0")
+    idx_jul = user_msg.find("Addendum 2 - Revised Ambient 42C")
+    assert 0 <= idx_jun < idx_jul, f"Expected chronological ordering, got:\n{user_msg}"
+    assert "Spreadsheet Worksheet Index" in user_msg
+    assert "`front_sheet`, `duct_assignment`, `cost_ledger`" in user_msg
+
+
+def test_v27_misplaced_mirrored_deliverable_recovery_hint(tmp_path: pathlib.Path) -> None:
+    """Regression test (v2.7): pre-finish gate surfaces exact misplaced/mirrored path when required file is missing."""
+    # Agent accidentally writes to /filesystem/filesystem/proj/output/submission.zip instead of /filesystem/proj/output/submission.zip
+    mirrored = tmp_path / "filesystem" / "proj_a" / "output" / "submission.zip"
+    mirrored.parent.mkdir(parents=True)
+    with zipfile.ZipFile(mirrored, "w") as zf:
+        zf.writestr("report.md", "# Report\nVerified.\n")
+
+    llm = ScriptedLLM(
+        [
+            # Turn 1: tries to stop while submission.zip sits at mirrored path -> blocked with recovery hint!
+            harness_v1.ModelReply(
+                message={"role": "assistant", "content": "Submitted submission.zip."},
+                finish_reason="stop",
+                input_tokens=300,
+                output_tokens=20,
+            ),
+            # Turn 2: copies file to canonical path
+            harness_v1.ModelReply(
+                message={
+                    "role": "assistant",
+                    "content": None,
+                    "tool_calls": [
+                        {
+                            "id": "tc_cp",
+                            "type": "function",
+                            "function": {
+                                "name": "bash",
+                                "arguments": json.dumps(
+                                    {
+                                        "command": "mkdir -p /filesystem/proj_a/output && cp /filesystem/filesystem/proj_a/output/submission.zip /filesystem/proj_a/output/submission.zip"
+                                    }
+                                ),
+                            },
+                        }
+                    ],
+                },
+                finish_reason="tool_calls",
+                input_tokens=450,
+                output_tokens=35,
+            ),
+            # Turn 3: finishes cleanly
+            harness_v1.ModelReply(
+                message={"role": "assistant", "content": "Copied submission.zip to canonical path."},
+                finish_reason="stop",
+                input_tokens=500,
+                output_tokens=20,
+            ),
+        ]
+    )
+    sim = asyncio.run(
+        local_runner.run_local_protocol_session(
+            instruction="You are working in `/filesystem/proj_a`. Write your deliverable to `/filesystem/proj_a/output/submission.zip`.",
+            sandbox_dir=tmp_path,
+            workdir="/filesystem",
+            llm_client=llm,
+            config=harness_v1.HarnessConfig(
+                model_name="gemini-4-neon",
+                enable_workspace_probe=False,
+                enable_prefinish_gate=True,
+                max_verify_rounds=0,
+            ),
+        )
+    )
+    assert sim.error_message is None
+    assert (tmp_path / "proj_a" / "output" / "submission.zip").is_file()
+    turn2_user_texts = [str(m.get("content", "")) for m in llm.seen_messages[1] if m.get("role") == "user"]
+    assert any(
+        "found same-name file at /filesystem/filesystem/proj_a/output/submission.zip" in t
+        for t in turn2_user_texts
+    ), turn2_user_texts
+
+
+def test_v27_inline_docx_template_placeholder_guard(tmp_path: pathlib.Path) -> None:
+    """Regression test (v2.7): catches bracketed inline template placeholders in .docx without false-flagging prose."""
+    bad_inline = tmp_path / "half_filled.docx"
+    _make_minimal_docx(bad_inline, ["Project: Building 4210", "Soil resistivity: [TBD] K-m/W"])
+    f_bad = verifier.audit_local_file(bad_inline)
+    assert not f_bad.ok
+    assert any("[TBD]" in e for e in f_bad.errors)
+
+    bad_braces = tmp_path / "mustache.docx"
+    _make_minimal_docx(bad_braces, ["Prepared for {{CLIENT_NAME}} on 2026-07-14."])
+    assert not verifier.audit_local_file(bad_braces).ok
+
+    clean_prose = tmp_path / "clean_prose.docx"
+    _make_minimal_docx(clean_prose, ["The contractor noted that todo lists from prior drafts are superseded."])
+    assert verifier.audit_local_file(clean_prose).ok
+
+
+def test_v27_prefinish_audit_forwards_zip_members_to_verifier(tmp_path: pathlib.Path) -> None:
+    """Regression test (v2.7): Deterministic Audit report surfaces ZIP member list to Stage 4 Cold Verifier."""
+    out_zip = tmp_path / "output" / "submission.zip"
+    out_zip.parent.mkdir(parents=True)
+    with zipfile.ZipFile(out_zip, "w") as zf:
+        zf.writestr("wire_schedule.csv", "circuit,size\nF1,4/0\n")
+        zf.writestr("design_basis.md", "# Design Basis\nNEC 2023.\n")
+
+    llm = ScriptedLLM(
+        [
+            harness_v1.ModelReply(
+                message={"role": "assistant", "content": "Built /app/output/submission.zip."},
+                finish_reason="stop",
+                input_tokens=200,
+                output_tokens=20,
+            ),
+            # Verifier turn sees Deterministic Audit with zip_members listed
+            harness_v1.ModelReply(
+                message={"role": "assistant", "content": "PASS"},
+                finish_reason="stop",
+                input_tokens=250,
+                output_tokens=5,
+            ),
+        ]
+    )
+    sim = asyncio.run(
+        local_runner.run_local_protocol_session(
+            instruction="Write your deliverable to `/app/output/submission.zip`.",
+            sandbox_dir=tmp_path,
+            workdir="/app",
+            llm_client=llm,
+            config=harness_v1.HarnessConfig(
+                model_name="gemini-4-neon",
+                enable_workspace_probe=False,
+                enable_prefinish_gate=True,
+                max_verify_rounds=1,
+            ),
+        )
+    )
+    assert sim.error_message is None
+    verifier_prompt = llm.seen_messages[1][1]["content"]
+    assert "zip_members=" in verifier_prompt
+    assert "wire_schedule.csv" in verifier_prompt
+    assert "design_basis.md" in verifier_prompt
+
+
+
 
 
 

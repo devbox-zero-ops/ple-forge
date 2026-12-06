@@ -862,6 +862,12 @@ async def discover_workspace(
             ]
             if common_root:
                 lines.append(f"- Common file root: `{common_root}/` (paths below are relative to this root)")
+                wd_norm = posixpath.normpath(str(data.get("workdir", session.workdir) or "/"))
+                if posixpath.normpath(common_root) != wd_norm:
+                    lines.append(
+                        f"- IMPORTANT CWD RULE: `bash` starts in `{wd_norm}` (NOT `{common_root}`). "
+                        f"Always `cd {common_root}` or use full absolute paths — do NOT reference relative paths like `templates/` from `{wd_norm}`."
+                    )
 
             # Zero-token check: warn if task.md duplicates session.instruction verbatim
             task_mds = [p for p in paths if posixpath.basename(p).lower() == "task.md"]
@@ -886,6 +892,27 @@ async def discover_workspace(
                 lines.append(f"  - ... ({len(files) - 150} more files; inspect via bash)")
             else:
                 lines.append("- Complete file listing above — do NOT waste turns running `ls`/`find` on these directories.")
+
+            eml_ledger = data.get("eml_ledger") or []
+            if eml_ledger:
+                lines.append("### Correspondence Timeline (`.eml`, chronological — verify later addenda/revisions govern)")
+                for e in eml_ledger[:30]:
+                    ep = str(e.get("path") or "")
+                    disp = ep[len(common_root) + 1 :] if common_root and ep.startswith(common_root + "/") else ep
+                    dt = str(e.get("date") or "undated")
+                    frm = str(e.get("from") or "?")
+                    subj = str(e.get("subject") or "(no subject)")
+                    lines.append(f"  - `{disp}` | {dt} | From: {frm} | Subj: {subj}")
+
+            xlsx_sheets = data.get("xlsx_sheets") or []
+            if xlsx_sheets:
+                lines.append("### Spreadsheet Worksheet Index (`.xlsx`, zero-token pre-scan)")
+                for x in xlsx_sheets[:25]:
+                    xp = str(x.get("path") or "")
+                    disp = xp[len(common_root) + 1 :] if common_root and xp.startswith(common_root + "/") else xp
+                    shs = ", ".join(f"`{s}`" for s in (x.get("sheets") or [])[:20])
+                    lines.append(f"  - `{disp}`: {shs}")
+
             return "\n".join(lines), snapshot
     except Exception as exc:
         await session.log(f"workspace probe skipped: {exc}")
@@ -961,7 +988,13 @@ async def run_container_prefinish_audit(
         lines = [f"Deterministic Pre-Finish Audit: {'PASS' if passed else 'FAIL'}"]
         for f in findings:
             mark = "OK" if f.get("ok") else "ERR"
-            lines.append(f"  [{mark}] {f['path']} ({f.get('size', 0)} bytes)")
+            det = f.get("details") or {}
+            extra = ""
+            if det.get("members"):
+                extra = f" | zip_members={det['members'][:15]}"
+            elif det.get("sheets"):
+                extra = f" | sheets={det['sheets'][:15]}"
+            lines.append(f"  [{mark}] {f['path']} ({f.get('size', 0)} bytes){extra}")
             for err in f.get("errors") or []:
                 lines.append(f"       ERROR: {err}")
         return passed, "\n".join(lines)
@@ -1659,7 +1692,7 @@ class PLEForgeHarness:
             100.0 * self.total_cache_read_tokens / max(self.total_input_tokens, 1)
         )
         await session.log(
-            f"PLE-Forge v2.6 finished: calls={self.total_calls} "
+            f"PLE-Forge v2.7 finished: calls={self.total_calls} "
             f"cache_hit={cache_pct:.1f}% est_cost_usd=${self.total_cost_usd:.4f}"
         )
         return summary or session.final_message

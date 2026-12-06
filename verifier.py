@@ -59,6 +59,12 @@ EXCEL_ERROR_TOKENS = frozenset({
     "#NULL!",
 })
 PLACEHOLDER_CELL_RE = re.compile(r"^\s*(tbd|tba|todo|xxx+|\?\?\+)\s*$", re.I)
+INLINE_TEMPLATE_PLACEHOLDER_RE = re.compile(
+    r"(?:\[\s*(?:tbd|tba|todo|xxx+|insert\b[^\]]{0,40})\s*\]"
+    r"|<<\s*(?:tbd|tba|todo|insert\b[^>]{0,40})\s*>>"
+    r"|\{\{\s*[A-Za-z0-9_.-]{2,40}\s*\}\})",
+    re.I,
+)
 
 MAX_DELIVERABLE_BYTES = 95 * 1024 * 1024  # 95 MiB (kit/artifacts.py limit)
 
@@ -93,15 +99,17 @@ _TARGET_CONTEXT_RE = re.compile(
     re.IGNORECASE,
 )
 
-# Bare deliverable filenames explicitly named after strong output-naming cues,
-# e.g. `Save it as Report_RevA.docx` or `document named Screen_Memo.docx`.
+# Bare or relative-subdirectory deliverable filenames explicitly named after strong
+# output-naming cues, e.g. `Save it as Report_RevA.docx`, `saved as Correspondence/Memo.docx`,
+# or `document named Screen_Memo.docx`.
 _BARE_OUTPUT_FILE_RE = re.compile(
-    r"(?:save(?:\s+(?:it|this|the\s+\w+))?\s+as"
+    r"(?:saved?(?:\s+(?:it|this|the\s+\w+))?\s+as"
+    r"|filed(?:\s+(?:it|this))?\s+as"
     r"|return(?:\s+your\s+work)?\s+as\s+(?:a\s+)?(?:single\s+)?(?:\w+\s+){0,3}?(?:named|called)"
     r"|(?:document|file|memo|report|workbook|spreadsheet|script|archive)\s+(?:named|called)"
     r"|deliver(?:\s+it)?\s+as"
     r"|write(?:\s+it)?\s+(?:as|to))\s+[`\"']?"
-    r"([A-Za-z0-9][A-Za-z0-9._-]{2,120}\.(?:zip|ifc|dxf|docx|xlsx|pdf|py|json|csv|md|txt))"
+    r"((?:[A-Za-z0-9._-]+/)*[A-Za-z0-9][A-Za-z0-9._-]{2,120}\.(?:zip|ifc|dxf|docx|xlsx|pdf|py|json|csv|md|txt))"
     r"[`\"']?(?=$|[\s.,;:)])",
     re.IGNORECASE,
 )
@@ -436,6 +444,10 @@ def _audit_docx_bytes(raw_bytes: bytes, label: str, errors: list[str], details: 
                     paras.append(txt)
                     if PLACEHOLDER_CELL_RE.match(txt):
                         placeholders.append(txt)
+                    else:
+                        m_in = INLINE_TEMPLATE_PLACEHOLDER_RE.search(txt)
+                        if m_in:
+                            placeholders.append(m_in.group(0))
             tables = list(root.iter(f"{w_ns}tbl"))
             if details is not None:
                 details["paragraphs"] = len(paras)
@@ -870,11 +882,12 @@ def audit_local_deliverables(
 def build_container_probe_script(workdir: str) -> str:
     """Returns a compact bash+python one-shot probe run inside the task container.
 
-    Collects file inventory (paths, sizes, mtimes), highlights task.md / README.md,
-    and checks available engineering solvers without spending any LLM tokens.
+    Collects file inventory (paths, sizes, mtimes), chronological `.eml` header
+    ledger (Date/From/Subject), multi-sheet `.xlsx` worksheet names, and available
+    engineering solvers without spending any LLM tokens.
     """
     py_code = r"""
-import json, os, pathlib, importlib
+import email.parser, email.utils, importlib, json, os, pathlib, xml.etree.ElementTree as ET, zipfile
 
 wd = os.environ.get("PLE_WORKDIR", os.getcwd())
 roots = []
@@ -905,6 +918,49 @@ for root in roots:
         if len(files) >= 300:
             break
 
+eml_ledger = []
+hp = email.parser.HeaderParser()
+for f in files:
+    if len(eml_ledger) >= 30:
+        break
+    fp = f["path"]
+    if fp.lower().endswith(".eml") and f["size"] <= 10 * 1024 * 1024:
+        try:
+            with open(fp, "r", encoding="utf-8", errors="replace") as fh:
+                head_txt = fh.read(8192)
+            msg = hp.parsestr(head_txt, headersonly=True)
+            date_s = str(msg.get("Date") or "").strip()[:60]
+            from_s = str(msg.get("From") or "").strip()[:80]
+            subj_s = str(msg.get("Subject") or "").strip()[:120]
+            ts = 0.0
+            try:
+                dt = email.utils.parsedate_to_datetime(date_s) if date_s else None
+                if dt is not None:
+                    ts = dt.timestamp()
+            except Exception:
+                ts = 0.0
+            eml_ledger.append({"path": fp, "date": date_s, "from": from_s, "subject": subj_s, "ts": ts})
+        except Exception:
+            pass
+eml_ledger.sort(key=lambda e: (e["ts"] == 0.0, e["ts"], e["path"]))
+
+xlsx_sheets = []
+for f in files:
+    if len(xlsx_sheets) >= 25:
+        break
+    fp = f["path"]
+    if fp.lower().endswith(".xlsx") and 0 < f["size"] <= 25 * 1024 * 1024:
+        try:
+            with zipfile.ZipFile(fp, "r") as zf:
+                if "xl/workbook.xml" in zf.namelist():
+                    xroot = ET.fromstring(zf.read("xl/workbook.xml"))
+                    names = [el.attrib.get("name", "") for el in xroot.iter() if el.tag.endswith("}sheet") or el.tag == "sheet"]
+                    names = [n for n in names if n]
+                    if names:
+                        xlsx_sheets.append({"path": fp, "sheets": names[:25]})
+        except Exception:
+            pass
+
 pkgs = ["numpy", "scipy", "sympy", "pandas", "openpyxl", "docx", "ifcopenshell", "ezdxf", "shapely", "trimesh", "fitz", "pdfplumber", "pypdf", "pulp", "ortools", "z3", "matplotlib", "reportlab"]
 avail = []
 for p in pkgs:
@@ -918,6 +974,8 @@ print(json.dumps({
     "workdir": wd,
     "file_count": len(files),
     "files": files[:180],
+    "eml_ledger": [{"path": e["path"], "date": e["date"], "from": e["from"], "subject": e["subject"]} for e in eml_ledger],
+    "xlsx_sheets": xlsx_sheets,
     "python_packages": avail,
 }, ensure_ascii=False))
 """.strip()
@@ -932,7 +990,32 @@ import csv, io, json, math, os, pathlib, py_compile, re, shutil, subprocess, sys
 paths = json.loads(os.environ["PLE_AUDIT_PATHS"])
 ERR_TOKS = {"#REF!", "#DIV/0!", "#VALUE!", "#NAME?", "#N/A", "#NUM!", "#NULL!"}
 PH_RE = re.compile(r"^\s*(tbd|tba|todo|xxx+|\?\?\+)\s*$", re.I)
+INLINE_PH_RE = re.compile(r"(?:\[\s*(?:tbd|tba|todo|xxx+|insert\b[^\]]{0,40})\s*\]|<<\s*(?:tbd|tba|todo|insert\b[^>]{0,40})\s*>>|\{\{\s*[A-Za-z0-9_.-]{2,40}\s*\}\})", re.I)
 NONFIN_RE = re.compile(r"^\s*(?:nan|[+-]?inf(?:inity)?)\s*$", re.I)
+
+def find_misplaced_matches(target_raw):
+    bname = os.path.basename(target_raw)
+    if not bname:
+        return []
+    hits, seen = [], set()
+    for root in (os.getcwd(), "/filesystem", "/app", "/workspace", "/tmp"):
+        if not os.path.isdir(root):
+            continue
+        for dp, dns, fns in os.walk(root):
+            dns[:] = [d for d in dns if d not in (".git", "__pycache__", "node_modules", ".venv")]
+            if bname in fns:
+                cand = os.path.join(dp, bname)
+                rp = os.path.realpath(cand)
+                if rp not in seen and cand != target_raw:
+                    try:
+                        if os.path.isfile(cand) and os.stat(cand).st_size > 0:
+                            seen.add(rp)
+                            hits.append(cand)
+                    except OSError:
+                        pass
+            if len(hits) >= 4:
+                return hits
+    return hits
 
 def audit_csv_bytes(raw_bytes, label, errors):
     try:
@@ -1030,6 +1113,10 @@ def audit_docx_bytes(raw_bytes, label, errors):
                     paras.append(txt)
                     if PH_RE.match(txt):
                         phs.append(txt)
+                    else:
+                        m_in = INLINE_PH_RE.search(txt)
+                        if m_in:
+                            phs.append(m_in.group(0))
             tables = list(root.iter(f"{w_ns}tbl"))
             if not paras and not tables:
                 errors.append(f"{label}: 0 non-empty paragraphs or tables")
@@ -1118,7 +1205,13 @@ for raw in paths:
     if p.is_symlink():
         item["errors"].append("is symlink")
     elif not p.exists():
-        item["errors"].append("missing")
+        alters = find_misplaced_matches(raw)
+        if alters:
+            item["errors"].append(
+                f"missing (found same-name file at {', '.join(alters[:3])} — verify and move/copy to exact required path)"
+            )
+        else:
+            item["errors"].append("missing")
     elif not p.is_file():
         item["errors"].append("not a regular file")
     else:
